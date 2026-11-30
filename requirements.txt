@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+requests
+pandas
+numpy
+pulp
+pydantic
+apscheduler
+tzdata
