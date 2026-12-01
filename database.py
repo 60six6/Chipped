@@ -1,10 +1,13 @@
+import os
 import sqlite3
 import hashlib
 import secrets
 import time
 from typing import Optional
 
-DB_PATH = "fpl_alpha.db"
+# Point DB_PATH at a persistent disk (e.g. /var/data/fpl_alpha.db on Render) so payments and the
+# captain accuracy log survive redeploys. Defaults to the original file.
+DB_PATH = os.getenv("DB_PATH", "fpl_alpha.db")
 
 
 def get_conn():
@@ -39,6 +42,16 @@ def init_db():
             invoice_id TEXT,
             status TEXT DEFAULT 'PENDING',
             created_at REAL
+        );
+        CREATE TABLE IF NOT EXISTS captain_log (
+            gw INTEGER PRIMARY KEY,
+            player_id INTEGER,
+            player_name TEXT,
+            team TEXT,
+            predicted_xpts REAL,
+            actual_points INTEGER,
+            created_at REAL,
+            settled_at REAL
         );
         CREATE TABLE IF NOT EXISTS leak_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -166,3 +179,51 @@ def check_access(token: Optional[str], ref_id: Optional[str], target_gw: int) ->
         if row and row["gw"] >= target_gw:
             return True
     return False
+
+
+# ---- Captain accuracy log ----------------------------------------------------
+def log_captain_pick(gw: int, player_id: int, name: str, team: str, xpts: float):
+    """Insert or refresh the model's captain pick for a GW. Settled rows are never changed."""
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO captain_log (gw, player_id, player_name, team, predicted_xpts, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(gw) DO UPDATE SET
+            player_id = excluded.player_id,
+            player_name = excluded.player_name,
+            team = excluded.team,
+            predicted_xpts = excluded.predicted_xpts
+        WHERE captain_log.actual_points IS NULL
+        """,
+        (gw, player_id, name, team, xpts, time.time()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def pending_captain_picks() -> list:
+    conn = get_conn()
+    rows = conn.execute("SELECT gw, player_id FROM captain_log WHERE actual_points IS NULL").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def settle_captain(gw: int, points: int):
+    conn = get_conn()
+    conn.execute(
+        "UPDATE captain_log SET actual_points = ?, settled_at = ? WHERE gw = ? AND actual_points IS NULL",
+        (points, time.time(), gw),
+    )
+    conn.commit()
+    conn.close()
+
+
+def recent_captain_log(limit: int = 12) -> list:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT gw, player_name, team, predicted_xpts, actual_points FROM captain_log ORDER BY gw DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
