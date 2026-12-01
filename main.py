@@ -2,6 +2,7 @@ import os
 import time
 import uuid
 import base64
+import secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -25,29 +26,28 @@ from database import (
 )
 from engine import (
     STATE,
-    LIVE_LEAKS,
     sync_fpl_api,
     auto_scan_team_news_and_leaks,
     poll_twitter_rss_feeds,
     parse_and_apply_leak_tweet,
-    recompute_predictions,
-    get_dashboard_data,
     optimize_best_xi,
     analyze_manager_squad,
 )
 
 # ==============================================================================
-# YOUR CONTACT & PAYMENT SETTINGS (Edit here locally or via Render Env Vars)
+# CHIPPED — CONTACT, PAYMENT & OTP SETTINGS (Configure via Render Env Vars)
 # ==============================================================================
-SUPPORT_WHATSAPP = os.getenv("SUPPORT_WHATSAPP", "254712345678")  # Format: 2547XXXXXXXX (no +)
-SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "support@fantasypredictor.co.ke")
+BRAND_NAME = "Chipped"
+SUPPORT_WHATSAPP = os.getenv("SUPPORT_WHATSAPP", "254712345678")
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "support@chipped.co.ke")
 SOCIAL_X_URL = os.getenv("SOCIAL_X_URL", "https://x.com")
 
-PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "DEMO")  # DEMO | INTASEND | DARAJA
+PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "PAYSTACK")  # DEMO | PAYSTACK | INTASEND | DARAJA
 UNLOCK_PRICE_KES = 20
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "fpl_secret_2026")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "chipped_secret_2026")
 TWITTER_RSS_FEEDS = os.getenv("TWITTER_RSS_FEEDS", "").split(",")
 
+PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "")
 INTASEND_SECRET_KEY = os.getenv("INTASEND_SECRET_KEY", "")
 DARAJA_CONSUMER_KEY = os.getenv("DARAJA_CONSUMER_KEY", "")
 DARAJA_CONSUMER_SECRET = os.getenv("DARAJA_CONSUMER_SECRET", "")
@@ -55,24 +55,69 @@ DARAJA_SHORTCODE = os.getenv("DARAJA_SHORTCODE", "174379")
 DARAJA_PASSKEY = os.getenv("DARAJA_PASSKEY", "")
 PUBLIC_CALLBACK_URL = os.getenv("PUBLIC_CALLBACK_URL", "https://your-app.onrender.com/api/payments/stk-callback")
 
-app = FastAPI(title="Fantasy Predictor — Kenya Edition", version="9.1.0")
+# Optional Africa's Talking SMS OTP settings
+AT_USERNAME = os.getenv("AT_USERNAME", "")
+AT_API_KEY = os.getenv("AT_API_KEY", "")
+AT_SENDER_ID = os.getenv("AT_SENDER_ID", "")
+
+app = FastAPI(title="Chipped — FPL Analytics", version="10.0.0")
 scheduler = BackgroundScheduler()
+
+
+def normalize_kenyan_phone(phone: str) -> str:
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        return "254" + digits[1:]
+    if (digits.startswith("7") or digits.startswith("1")) and len(digits) == 9:
+        return "254" + digits
+    return digits
 
 
 def ensure_extra_tables():
     conn = get_conn()
-    conn.execute(
+    conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS user_feedback (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             rating INTEGER,
             message TEXT,
             created_at REAL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS otp_codes (
+            phone TEXT PRIMARY KEY,
+            code TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
         """
     )
     conn.commit()
     conn.close()
+
+
+def send_sms_otp(phone_254: str, code: str) -> bool:
+    if not AT_USERNAME or not AT_API_KEY:
+        return False
+    try:
+        payload = {
+            "username": AT_USERNAME,
+            "to": f"+{phone_254}",
+            "message": f"Your Chipped verification code is {code}. Valid for 5 minutes.",
+        }
+        if AT_SENDER_ID.strip():
+            payload["from"] = AT_SENDER_ID.strip()
+        res = requests.post(
+            "https://api.africastalking.com/version1/messaging",
+            headers={
+                "apiKey": AT_API_KEY,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            data=payload,
+            timeout=15,
+        )
+        return res.status_code in (200, 201)
+    except Exception:
+        return False
 
 
 @app.on_event("startup")
@@ -92,10 +137,20 @@ def on_shutdown():
     scheduler.shutdown(wait=False)
 
 
-class AuthPayload(BaseModel):
-    identifier: str
+class OtpRequestPayload(BaseModel):
+    phone: str
+
+
+class RegisterOtpPayload(BaseModel):
+    phone: str
+    otp: str
     password: str
     fpl_team_id: Optional[int] = None
+
+
+class LoginPayload(BaseModel):
+    identifier: str
+    password: str
 
 
 class ProfileUpdatePayload(BaseModel):
@@ -118,14 +173,61 @@ class FeedbackPayload(BaseModel):
     message: str = ""
 
 
+@app.post("/api/auth/request-otp")
+def api_request_otp(payload: OtpRequestPayload):
+    phone_254 = normalize_kenyan_phone(payload.phone)
+    if len(phone_254) != 12 or not phone_254.startswith("254"):
+        return {"ok": False, "error": "Enter a valid Kenyan phone number (e.g., 0712345678)."}
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires_at = time.time() + 300
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO otp_codes (phone, code, expires_at) VALUES (?, ?, ?)",
+        (phone_254, code, expires_at),
+    )
+    conn.commit()
+    conn.close()
+
+    sms_sent = send_sms_otp(phone_254, code)
+    if sms_sent:
+        return {"ok": True, "sms_sent": True, "message": f"OTP sent via SMS to +{phone_254}."}
+    return {
+        "ok": True,
+        "sms_sent": False,
+        "dev_otp": code,
+        "message": f"OTP generated for +{phone_254} (SMS gateway not configured—use test code {code} to verify).",
+    }
+
+
 @app.post("/api/auth/register")
-def api_register(payload: AuthPayload):
-    return register_user(payload.identifier, payload.password, payload.fpl_team_id)
+def api_register(payload: RegisterOtpPayload):
+    phone_254 = normalize_kenyan_phone(payload.phone)
+    if len(phone_254) != 12 or not phone_254.startswith("254"):
+        return {"ok": False, "error": "Enter a valid Kenyan phone number (e.g., 0712345678)."}
+    if len(payload.password) < 4:
+        return {"ok": False, "error": "Password must be at least 4 characters."}
+
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT code, expires_at FROM otp_codes WHERE phone = ?", (phone_254,))
+    row = cur.fetchone()
+    if not row or row["code"] != payload.otp.strip() or time.time() > float(row["expires_at"]):
+        conn.close()
+        return {"ok": False, "error": "Invalid or expired OTP. Request a new code first."}
+
+    cur.execute("DELETE FROM otp_codes WHERE phone = ?", (phone_254,))
+    conn.commit()
+    conn.close()
+
+    return register_user(phone_254, payload.password, payload.fpl_team_id)
 
 
 @app.post("/api/auth/login")
-def api_login(payload: AuthPayload):
-    return login_user(payload.identifier, payload.password)
+def api_login(payload: LoginPayload):
+    norm = normalize_kenyan_phone(payload.identifier)
+    ident = norm if (len(norm) == 12 and norm.startswith("254")) else payload.identifier.strip().lower()
+    return login_user(ident, payload.password)
 
 
 @app.get("/api/auth/me")
@@ -179,15 +281,6 @@ def api_feedback(payload: FeedbackPayload):
     return {"ok": True}
 
 
-def normalize_kenyan_phone(phone: str) -> str:
-    digits = "".join(ch for ch in phone if ch.isdigit())
-    if digits.startswith("0") and len(digits) == 10:
-        return "254" + digits[1:]
-    if (digits.startswith("7") or digits.startswith("1")) and len(digits) == 9:
-        return "254" + digits
-    return digits
-
-
 @app.post("/api/pay/stk-push")
 def initiate_stk_push(req: StkRequest, authorization: Optional[str] = Header(None)):
     token = authorization.replace("Bearer ", "") if authorization else None
@@ -210,7 +303,37 @@ def initiate_stk_push(req: StkRequest, authorization: Optional[str] = Header(Non
         }
 
     try:
-        if PAYMENT_PROVIDER == "INTASEND":
+        if PAYMENT_PROVIDER == "PAYSTACK":
+            res = requests.post(
+                "https://api.paystack.co/charge",
+                headers={
+                    "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "email": f"{phone_254}@chipped.co.ke",
+                    "amount": int(UNLOCK_PRICE_KES) * 100,
+                    "currency": "KES",
+                    "reference": ref_id,
+                    "mobile_money": {
+                        "phone": f"+{phone_254}",
+                        "provider": "mpesa",
+                    },
+                },
+                timeout=20,
+            ).json()
+
+            if res.get("status"):
+                record_payment(ref_id, user_id, phone_254, req.gw, UNLOCK_PRICE_KES)
+                return {
+                    "ok": True,
+                    "mode": "LIVE",
+                    "ref_id": ref_id,
+                    "message": f"Payment prompt sent to +{phone_254}. Enter your PIN to unlock.",
+                }
+            return {"ok": False, "error": res.get("message", "Paystack payment request failed.")}
+
+        elif PAYMENT_PROVIDER == "INTASEND":
             res = requests.post(
                 "https://api.intasend.com/api/v1/payment/mpesa-stk-push/",
                 headers={"Authorization": f"Bearer {INTASEND_SECRET_KEY}", "Content-Type": "application/json"},
@@ -246,8 +369,8 @@ def initiate_stk_push(req: StkRequest, authorization: Optional[str] = Header(Non
                     "PartyB": DARAJA_SHORTCODE,
                     "PhoneNumber": phone_254,
                     "CallBackURL": f"{PUBLIC_CALLBACK_URL}?ref={ref_id}",
-                    "AccountReference": "FantasyPredictor",
-                    "TransactionDesc": "FPL Best XI & Individual Squad Pro",
+                    "AccountReference": "Chipped",
+                    "TransactionDesc": "Chipped FPL Best XI & Squad Pro",
                 },
                 timeout=20,
             ).json()
@@ -256,6 +379,8 @@ def initiate_stk_push(req: StkRequest, authorization: Optional[str] = Header(Non
                 record_payment(ref_id, user_id, phone_254, req.gw, UNLOCK_PRICE_KES)
                 return {"ok": True, "mode": "LIVE", "ref_id": ref_id, "message": f"Payment prompt sent to {phone_254}. Enter PIN!"}
             return {"ok": False, "error": stk_res.get("errorMessage", "Safaricom request failed.")}
+
+        return {"ok": False, "error": "Unsupported payment provider configured."}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -267,7 +392,12 @@ def confirm_demo_pay(ref_id: str):
 
 
 @app.post("/api/payments/stk-callback")
-async def payment_webhook_callback(payload: dict, ref: Optional[str] = None):
+async def payment_webhook_callback(request: Request, ref: Optional[str] = None):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
     stk = payload.get("Body", {}).get("stkCallback", {})
     if stk and str(stk.get("ResultCode")) == "0" and ref:
         mark_payment_paid(ref)
@@ -276,6 +406,11 @@ async def payment_webhook_callback(payload: dict, ref: Optional[str] = None):
     if api_ref and payload.get("state") == "COMPLETE":
         mark_payment_paid(api_ref)
 
+    if payload.get("event") == "charge.success":
+        ps_ref = payload.get("data", {}).get("reference")
+        if ps_ref:
+            mark_payment_paid(ps_ref)
+
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
@@ -283,6 +418,20 @@ async def payment_webhook_callback(payload: dict, ref: Optional[str] = None):
 def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
     token = authorization.replace("Bearer ", "") if authorization else None
     paid = check_access(token, ref_id, STATE["next_gw"])
+
+    if not paid and PAYMENT_PROVIDER == "PAYSTACK" and PAYSTACK_SECRET_KEY:
+        try:
+            verify = requests.get(
+                f"https://api.paystack.co/transaction/verify/{ref_id}",
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+                timeout=10,
+            ).json()
+            if verify.get("status") and verify.get("data", {}).get("status") == "success":
+                mark_payment_paid(ref_id)
+                paid = True
+        except Exception:
+            pass
+
     return {"paid": paid}
 
 
@@ -298,6 +447,7 @@ def twitter_scraper_webhook(payload: TwitterWebhookPayload):
 def api_predictions(horizon: int = 1, refresh: bool = False):
     if refresh:
         sync_fpl_api(force=True)
+    from engine import get_dashboard_data
     return get_dashboard_data(horizon=horizon)
 
 
@@ -341,16 +491,16 @@ async def custom_404_handler(request: Request, exc):
         <head>
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <title>404 — Offside! Page Not Found</title>
+          <title>404 — Chipped</title>
           <script src="https://cdn.tailwindcss.com"></script>
         </head>
         <body class="bg-[#37003c] text-white min-h-screen flex items-center justify-center p-6 text-center font-sans">
           <div class="max-w-md space-y-4">
             <div class="text-6xl font-black text-[#00ff87]">404</div>
             <h1 class="text-2xl font-extrabold">Caught Offside!</h1>
-            <p class="text-sm text-purple-200">The page you are looking for does not exist or has been moved.</p>
+            <p class="text-sm text-purple-200">The page you are looking for does not exist.</p>
             <a href="/" class="inline-block bg-[#00ff87] text-[#37003c] font-black px-6 py-3 rounded-xl text-sm shadow-lg">
-              ← Back to Dashboard
+              ← Back to Chipped
             </a>
           </div>
         </body>
@@ -367,472 +517,247 @@ def index():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Fantasy Predictor — Live xPts, Pro Best XI & Individual Squad Transfers</title>
+  <title>Chipped — Live xPts, Pro Best XI & Individual Squad Transfers</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
     html { scroll-behavior: smooth; }
-    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f4f5f7; color: #37003c; transition: background-color 0.2s, color 0.2s; }
-    body.dark-mode { background-color: #120616; color: #f5e9f8; }
-    body.dark-mode .surface-card { background-color: #1e0b24; border-color: #3a1944; color: #f5e9f8; }
-    body.dark-mode .sub-panel { background-color: #16081b; border-color: #35163f; color: #e9d8ee; }
-    body.dark-mode .muted-copy { color: #c4a9cc; }
-    body.dark-mode .tbl-head { background-color: #280e31; color: #e2c8eb; border-color: #3f1c4b; }
-    body.dark-mode .tbl-row:hover { background-color: #2a1033; }
-    body.dark-mode .input-field { background-color: #15071a; border-color: #462052; color: #ffffff; }
-
+    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f4f5f7; color: #37003c; }
     .fpl-purple { background-color: #37003c; }
     .fpl-gradient { background: linear-gradient(90deg, #00ff87 0%, #02efff 100%); }
     .fpl-hero-bg { background: linear-gradient(135deg, #37003c 0%, #5a0063 55%, #240028 100%); }
     .fpl-pitch {
       background:
         linear-gradient(to bottom, rgba(255,255,255,0.28) 2px, transparent 2px),
-        repeating-linear-gradient(
-          to bottom,
-          #00b159 0px,
-          #00b159 54px,
-          #009e4f 54px,
-          #009e4f 108px
-        );
-      box-shadow: inset 0 0 30px rgba(0, 60, 25, 0.35);
+        repeating-linear-gradient(to bottom, #00b159 0px, #00b159 54px, #009e4f 54px, #009e4f 108px);
     }
     .fdr-1 { background-color: #375523; color: #ffffff; }
     .fdr-2 { background-color: #01fc7a; color: #37003c; }
     .fdr-3 { background-color: #e7e7e7; color: #37003c; }
     .fdr-4 { background-color: #ff1751; color: #ffffff; }
     .fdr-5 { background-color: #80072d; color: #ffffff; }
-    .tab-active {
-      background: linear-gradient(90deg, #00ff87 0%, #02efff 100%);
-      color: #37003c !important;
-      font-weight: 800;
-    }
+    .tab-active { background: linear-gradient(90deg, #00ff87 0%, #02efff 100%); color: #37003c !important; font-weight: 800; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .spinner {
-      width: 22px; height: 22px;
-      border: 3px solid rgba(55, 0, 60, 0.2);
-      border-top-color: #00ff87;
-      border-radius: 50%;
-      animation: spin 0.7s linear infinite;
-      display: inline-block;
-    }
+    .spinner { width: 20px; height: 20px; border: 3px solid rgba(55,0,60,0.2); border-top-color: #00ff87; border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block; }
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
 
-  <!-- Toast Notification -->
   <div id="toast" class="hidden fixed bottom-5 left-5 z-50 fpl-purple text-white text-xs font-bold px-4 py-3 rounded-xl shadow-2xl border-2 border-[#00ff87]"></div>
 
-  <!-- Back-to-Top Button -->
-  <button id="back-to-top" onclick="window.scrollTo({top: 0, behavior: 'smooth'})"
-    class="hidden fixed bottom-5 right-5 z-40 fpl-purple text-[#00ff87] border border-[#00ff87] w-10 h-10 rounded-full shadow-xl font-black text-sm hover:scale-105 transition"
-    title="Back to Top">
-    ↑
-  </button>
+  <!-- MANDATORY ENTRY AUTH GATE (Shown until registered/logged in) -->
+  <div id="entry-auth-gate" class="fixed inset-0 z-50 fpl-hero-bg flex items-center justify-center p-4 overflow-y-auto">
+    <div class="bg-white text-[#37003c] rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border-2 border-[#00ff87]">
+      <div class="fpl-purple text-white px-6 py-5">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl fpl-gradient flex items-center justify-center text-[#37003c] font-black text-lg">CH</div>
+          <div>
+            <h1 class="text-xl font-black tracking-tight">Chipped</h1>
+            <p class="text-xs text-purple-200">Register with your phone & OTP or sign in to enter</p>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2 mt-4 bg-black/30 p-1 rounded-xl text-xs font-extrabold">
+          <button id="mode-register-btn" onclick="setAuthMode('register')" class="py-2 rounded-lg tab-active">Register (OTP)</button>
+          <button id="mode-login-btn" onclick="setAuthMode('login')" class="py-2 rounded-lg text-white/80">Log In</button>
+        </div>
+      </div>
 
-  <!-- Announcements / Updates Bar -->
-  <div id="announcement-bar" class="bg-[#00ff87] text-[#37003c] text-xs font-extrabold px-4 py-1.5">
-    <div class="max-w-7xl mx-auto flex items-center justify-between gap-2">
-      <span id="announcement-text">PRO BUNDLE (KES 20): Unlock the Best XI Pitch + Individual Squad Transfers & Chip Guidance for this Gameweek!</span>
-      <button onclick="document.getElementById('announcement-bar').classList.add('hidden')" class="text-[#37003c] hover:opacity-70 font-black">✕</button>
+      <!-- REGISTER WITH PHONE + OTP -->
+      <div id="gate-register-form" class="p-6 space-y-3.5 text-sm">
+        <div>
+          <label class="block text-xs font-extrabold mb-1">Phone Number (Kenya)</label>
+          <div class="flex gap-2">
+            <input id="reg-phone" type="tel" placeholder="0712345678"
+              class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-bold" />
+            <button onclick="requestOtp()" class="fpl-purple text-[#00ff87] font-extrabold px-3.5 py-2.5 rounded-xl text-xs whitespace-nowrap">
+              Send OTP
+            </button>
+          </div>
+          <p id="otp-hint" class="text-[11px] text-emerald-700 font-bold mt-1"></p>
+        </div>
+
+        <div>
+          <label class="block text-xs font-extrabold mb-1">6-Digit OTP Code</label>
+          <input id="reg-otp" type="text" maxlength="6" placeholder="Enter 6-digit OTP"
+            class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-bold tracking-widest" />
+        </div>
+
+        <div>
+          <label class="block text-xs font-extrabold mb-1">Create Password</label>
+          <input id="reg-password" type="password" placeholder="At least 4 characters"
+            class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-semibold" />
+        </div>
+
+        <div>
+          <label class="block text-xs font-extrabold mb-1">FPL Team ID (Optional)</label>
+          <input id="reg-team-id" type="number" placeholder="e.g. 895045"
+            class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-semibold" />
+        </div>
+
+        <p id="gate-error" class="text-xs text-rose-600 font-bold"></p>
+        <button onclick="submitRegister()" class="w-full fpl-gradient text-[#37003c] font-black py-3 rounded-xl text-sm shadow-lg">
+          Verify OTP & Enter Chipped
+        </button>
+      </div>
+
+      <!-- LOGIN FORM -->
+      <div id="gate-login-form" class="hidden p-6 space-y-3.5 text-sm">
+        <div>
+          <label class="block text-xs font-extrabold mb-1">Phone Number or Account ID</label>
+          <input id="login-id" type="text" placeholder="0712345678"
+            class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-bold" />
+        </div>
+        <div>
+          <label class="block text-xs font-extrabold mb-1">Password</label>
+          <input id="login-pass" type="password" placeholder="Your password"
+            class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 font-semibold" />
+        </div>
+        <p id="login-error" class="text-xs text-rose-600 font-bold"></p>
+        <button onclick="submitLogin()" class="w-full fpl-purple text-[#00ff87] font-black py-3 rounded-xl text-sm shadow-lg">
+          Log In to Chipped
+        </button>
+      </div>
     </div>
   </div>
 
-  <!-- Top Navigation Bar -->
-  <header class="fpl-purple text-white sticky top-0 z-40 shadow-lg">
-    <div class="max-w-7xl mx-auto px-4">
-      <div class="flex flex-wrap items-center justify-between py-3 gap-3 border-b border-white/10">
+  <!-- MAIN APP (Visible once authenticated) -->
+  <div id="app-shell" class="hidden min-h-screen flex flex-col">
+    <header class="fpl-purple text-white sticky top-0 z-40 shadow-lg">
+      <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-3">
-          <div class="w-10 h-10 rounded-xl fpl-gradient flex items-center justify-center text-[#37003c] font-black text-xl shadow">
-            PL
-          </div>
+          <div class="w-10 h-10 rounded-xl fpl-gradient flex items-center justify-center text-[#37003c] font-black text-xl">CH</div>
           <div>
             <div class="flex items-center gap-2">
-              <span class="text-lg sm:text-xl font-extrabold tracking-tight">Fantasy <span class="text-[#00ff87]">Predictor</span></span>
+              <span class="text-xl font-extrabold tracking-tight">Chip<span class="text-[#00ff87]">ped</span></span>
               <span id="gw-badge" class="text-[11px] bg-white/15 text-[#00ff87] px-2.5 py-0.5 rounded-full font-bold">GW --</span>
             </div>
-            <p id="sync-status" class="text-[11px] text-purple-200">Connecting to official Premier League servers...</p>
+            <p id="sync-status" class="text-[11px] text-purple-200">Syncing FPL data...</p>
           </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div class="hidden sm:block bg-black/30 border border-white/15 rounded-lg px-3 py-1 text-right">
-            <div class="text-[9px] uppercase tracking-wider text-[#02efff] font-bold">Gameweek Deadline</div>
-            <div id="deadline-timer" class="text-xs font-extrabold text-white">--d --h --m</div>
-          </div>
-
-          <div class="bg-black/30 border border-white/15 rounded-lg p-1 flex text-xs font-bold">
-            <button onclick="setHorizon(1)" id="h-btn-1" class="px-2.5 py-1 rounded tab-active">GW+1</button>
-            <button onclick="setHorizon(3)" id="h-btn-3" class="px-2.5 py-1 rounded text-white/80 hover:text-white">3 GWs</button>
-            <button onclick="setHorizon(5)" id="h-btn-5" class="px-2.5 py-1 rounded text-white/80 hover:text-white">5 GWs</button>
-          </div>
-
-          <button id="theme-btn" onclick="toggleDarkMode()" class="bg-white/15 hover:bg-white/25 text-[#00ff87] text-xs font-extrabold px-3 py-2 rounded-lg" title="Toggle Dark Mode">
-            🌙 Dark
-          </button>
-
-          <button id="auth-btn" onclick="openAccountOrAuth()" class="bg-white/15 hover:bg-white/25 text-white text-xs font-bold px-3 py-2 rounded-lg">
-            Sign In
-          </button>
-
-          <span id="pro-badge" class="hidden text-xs font-extrabold bg-[#00ff87] text-[#37003c] px-3 py-1.5 rounded-full">
-            PRO UNLOCKED ✓
-          </span>
-          <button id="unlock-header-btn" onclick="openPayModal()"
-            class="bg-green-500 hover:bg-green-400 text-[#37003c] text-xs font-black px-3.5 py-2 rounded-lg shadow-lg">
+          <span id="user-badge" class="text-xs font-bold bg-white/10 px-3 py-1.5 rounded-lg"></span>
+          <span id="pro-badge" class="hidden text-xs font-extrabold bg-[#00ff87] text-[#37003c] px-3 py-1.5 rounded-full">PRO UNLOCKED ✓</span>
+          <button id="unlock-header-btn" onclick="openPayModal()" class="bg-green-500 hover:bg-green-400 text-[#37003c] text-xs font-black px-3.5 py-2 rounded-lg">
             Unlock Pro (KES 20)
           </button>
+          <button onclick="logoutUser()" class="bg-white/15 hover:bg-white/25 text-xs font-bold px-3 py-2 rounded-lg">
+            Sign Out
+          </button>
         </div>
       </div>
 
-      <!-- FPL Navigation Tabs -->
-      <nav class="flex items-center gap-1.5 py-2 overflow-x-auto text-xs font-bold">
-        <button onclick="switchTab('best-xi')" id="nav-best-xi" class="px-4 py-2 rounded-lg tab-active transition">
-          Best XI Pitch ★
-        </button>
-        <button onclick="switchTab('my-team')" id="nav-my-team" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10 transition">
-          My FPL Team & Transfers ★
-        </button>
-        <button onclick="switchTab('fixtures')" id="nav-fixtures" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10 transition">
-          Fixtures & FDR
-        </button>
-        <button onclick="switchTab('stats')" id="nav-stats" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10 transition">
-          Player xPts Table
-        </button>
-        <button onclick="syncNow()" class="ml-auto px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[#00ff87] text-[11px] font-bold">
-          ↻ Sync Live Data
-        </button>
+      <nav class="max-w-7xl mx-auto px-4 flex items-center gap-1.5 pb-2.5 overflow-x-auto text-xs font-bold">
+        <button onclick="switchTab('best-xi')" id="nav-best-xi" class="px-4 py-2 rounded-lg tab-active">Best XI Pitch ★</button>
+        <button onclick="switchTab('my-team')" id="nav-my-team" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10">My FPL Team & Transfers ★</button>
+        <button onclick="switchTab('fixtures')" id="nav-fixtures" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10">Fixtures & FDR</button>
+        <button onclick="switchTab('stats')" id="nav-stats" class="px-4 py-2 rounded-lg text-white/85 hover:bg-white/10">Player xPts Table</button>
       </nav>
-    </div>
-  </header>
+    </header>
 
-  <!-- Hero Banner with 3 Distinct Picks -->
-  <section class="fpl-hero-bg text-white py-5 px-4 shadow-inner">
-    <div class="max-w-7xl mx-auto">
-      <div id="highlights-grid" class="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div class="bg-white/10 rounded-2xl p-4 animate-pulse h-24"></div>
-        <div class="bg-white/10 rounded-2xl p-4 animate-pulse h-24"></div>
-        <div class="bg-white/10 rounded-2xl p-4 animate-pulse h-24"></div>
-      </div>
-    </div>
-  </section>
+    <section class="fpl-hero-bg text-white py-5 px-4">
+      <div id="highlights-grid" class="max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-4"></div>
+    </section>
 
-  <!-- Main Workspace -->
-  <main class="max-w-7xl mx-auto w-full px-4 py-6 flex-1 space-y-6">
-
-    <!-- TAB 1: PRO BEST XI PITCH + AUTOMATED LINEUP UPDATES & INJURY NEWS -->
-    <div id="tab-best-xi" class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-      <div class="lg:col-span-2 surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-        <div class="fpl-purple text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+    <main class="max-w-7xl mx-auto w-full px-4 py-6 flex-1 space-y-6">
+      <div id="tab-best-xi" class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+        <div class="fpl-purple text-white px-5 py-3.5 flex items-center justify-between">
           <div>
-            <h2 class="text-base font-extrabold">Pro Best Starting XI (<span id="xi-horizon-text">GW+1</span>)</h2>
-            <p class="text-[11px] text-purple-200">Optimal £83.0m starting lineup • Automatically recalculates as team news & feeds update</p>
+            <h2 class="text-base font-extrabold">Pro Best Starting XI</h2>
+            <p class="text-[11px] text-purple-200">Optimal £83.0m starting lineup • Automatically updates with team news</p>
           </div>
-          <div class="flex items-center gap-3">
-            <button onclick="shareWhatsApp()" class="bg-[#25D366] hover:opacity-95 text-white text-xs font-extrabold px-3 py-1.5 rounded-lg shadow">
-              Share to WhatsApp
-            </button>
-            <div id="xi-metrics" class="text-right"></div>
-          </div>
+          <div id="xi-metrics" class="text-right"></div>
         </div>
-
         <div class="p-4">
-          <!-- Locked Paywall Banner -->
-          <div id="xi-locked-box" class="fpl-pitch rounded-2xl p-8 text-center text-white border-2 border-[#008744] space-y-3">
-            <div class="inline-flex items-center justify-center w-12 h-12 rounded-full bg-[#37003c] border-2 border-[#00ff87] text-2xl shadow-lg">🔒</div>
-            <h3 class="text-xl font-extrabold">Pro Feature: Best Starting XI & Captaincy</h3>
-            <p class="text-xs text-white/95 max-w-md mx-auto leading-relaxed">
-              Unlock both the <span class="font-extrabold text-[#00ff87]">Best 11 Pitch Lineup</span> and <span class="font-extrabold text-[#00ff87]">Individual Squad Transfers & Chip Guidance</span> for <span class="bg-[#37003c] text-[#00ff87] px-2 py-0.5 rounded font-extrabold">KES 20</span>.
-            </p>
-            <button onclick="openPayModal()" class="bg-[#37003c] hover:bg-black text-[#00ff87] border-2 border-[#00ff87] font-black px-6 py-3 rounded-xl text-sm shadow-xl transition">
-              Unlock Pro Bundle — KES 20
-            </button>
-          </div>
-
-          <!-- Unlocked Official FPL Pitch -->
-          <div id="best-xi-pitch" class="hidden fpl-pitch rounded-2xl p-4 sm:p-6 border-2 border-[#008744] space-y-4"></div>
-        </div>
-      </div>
-
-      <!-- Right Col: Automated Lineup Scanner & Injury News -->
-      <div class="space-y-6">
-        <div class="surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div class="bg-[#37003c] text-white px-4 py-3 flex items-center justify-between">
-            <h3 class="text-sm font-extrabold">Automated Lineup & Leak Sync</h3>
-            <span class="text-[10px] font-extrabold bg-[#00ff87] text-[#37003c] px-2 py-0.5 rounded">AUTO-ACTIVE</span>
-          </div>
-          <div class="p-4 space-y-3">
-            <p class="text-xs muted-copy text-slate-600">
-              Automatically scans live FPL availability news and incoming webhook/RSS feeds to adjust minutes and recalculate projections without manual overrides.
-            </p>
-            <div class="space-y-1.5 max-h-44 overflow-y-auto text-xs" id="active-leaks-list"></div>
-          </div>
-        </div>
-
-        <div class="surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div class="bg-rose-600 text-white px-4 py-3 flex items-center justify-between">
-            <h3 class="text-sm font-extrabold">FPL Injury & Suspension News</h3>
-            <span class="text-[10px] font-bold bg-white/20 px-2 py-0.5 rounded">OFFICIAL</span>
-          </div>
-          <div id="injury-feed" class="p-3 space-y-2 max-h-64 overflow-y-auto text-xs"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- TAB 2: PRO INDIVIDUAL FPL TEAM, TARGETED TRANSFERS & RULE-BASED CHIP GUIDANCE -->
-    <div id="tab-my-team" class="hidden space-y-6">
-      <div class="surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-        <div class="fpl-purple text-white px-5 py-4 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 class="text-lg font-extrabold">Pro Individual Squad Analyzer, Transfers & Chip Guidance</h2>
-            <p class="text-xs text-purple-200">
-              Load your FPL team for personalized transfer priorities and chip timing based on free transfer banking (1/GW, max 5), -4 hits, and season chip sets.
-            </p>
-          </div>
-          <span class="text-[11px] font-black bg-[#00ff87] text-[#37003c] px-3 py-1 rounded-full">PRO FEATURE • KES 20</span>
-        </div>
-
-        <div class="p-5 space-y-5">
-          <!-- Locked State for My Team -->
-          <div id="team-locked-box" class="sub-panel bg-slate-50 border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+          <div id="xi-locked-box" class="fpl-pitch rounded-2xl p-8 text-center text-white space-y-3">
             <div class="text-2xl">🔒</div>
-            <h3 class="text-base font-extrabold">Unlock Individual Squad Transfers & Chip Guidance</h3>
-            <p class="text-xs muted-copy text-slate-600 max-w-lg mx-auto">
-              Enter your FPL Manager ID and unlock both the <b>Best XI Pitch</b> and your <b>Individual Squad & Chip Guidance</b> with one <b>KES 20</b> unlock.
-            </p>
-            <button onclick="openPayModal()" class="bg-green-600 hover:bg-green-500 text-white font-black px-5 py-2.5 rounded-xl text-xs shadow">
+            <h3 class="text-xl font-extrabold">Unlock Best XI & Squad Advisor</h3>
+            <p class="text-xs text-white/90 max-w-md mx-auto">Unlock both the Best XI Pitch and Individual Squad Transfers & Chip Guidance for KES 20.</p>
+            <button onclick="openPayModal()" class="bg-[#37003c] text-[#00ff87] border-2 border-[#00ff87] font-black px-6 py-3 rounded-xl text-sm">
               Unlock Pro — KES 20
             </button>
           </div>
-
-          <!-- Unlocked Squad Analyzer -->
-          <div id="team-unlocked-box" class="hidden space-y-5">
-            <div class="flex flex-wrap gap-3 max-w-xl">
-              <input id="manager-id-input" type="number" placeholder="Enter FPL Manager ID (e.g. 895045)"
-                class="input-field flex-1 bg-slate-50 border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-bold" />
-              <button onclick="analyzeMyTeam()" class="fpl-gradient text-[#37003c] font-extrabold px-6 py-2.5 rounded-xl text-sm shadow">
-                Load My Team
-              </button>
-            </div>
-            <div id="my-team-output"></div>
-          </div>
+          <div id="best-xi-pitch" class="hidden fpl-pitch rounded-2xl p-4 sm:p-6 space-y-4"></div>
         </div>
       </div>
-    </div>
 
-    <!-- TAB 3: UPCOMING GAMEWEEK FIXTURES & FDR -->
-    <div id="tab-fixtures" class="hidden space-y-6">
-      <div class="surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-        <div class="fpl-purple text-white px-5 py-4 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 id="fixtures-heading" class="text-lg font-extrabold">Gameweek Fixtures & Difficulty Ratings</h2>
-            <p class="text-xs text-purple-200">Official Premier League kickoff times and Fixture Difficulty Ratings (1 = Easiest, 5 = Hardest)</p>
-          </div>
-          <div class="flex items-center gap-1.5 text-[11px] font-extrabold">
-            <span class="px-2 py-0.5 rounded fdr-1">1</span>
-            <span class="px-2 py-0.5 rounded fdr-2">2</span>
-            <span class="px-2 py-0.5 rounded fdr-3">3</span>
-            <span class="px-2 py-0.5 rounded fdr-4">4</span>
-            <span class="px-2 py-0.5 rounded fdr-5">5</span>
-          </div>
+      <div id="tab-my-team" class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
+        <h2 class="text-lg font-extrabold">Individual Squad Analyzer, Transfers & Chip Guidance</h2>
+        <div id="team-locked-box" class="bg-slate-50 border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+          <p class="text-xs text-slate-600">Unlock Pro (KES 20) to load your FPL squad, transfer targets, and chip guidance.</p>
+          <button onclick="openPayModal()" class="bg-green-600 text-white font-black px-5 py-2.5 rounded-xl text-xs">Unlock Pro — KES 20</button>
         </div>
-        <div id="fixtures-grid" class="p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+        <div id="team-unlocked-box" class="hidden space-y-4">
+          <div class="flex gap-3 max-w-xl">
+            <input id="manager-id-input" type="number" placeholder="Enter FPL Manager ID" class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-bold" />
+            <button onclick="analyzeMyTeam()" class="fpl-gradient text-[#37003c] font-extrabold px-6 py-2.5 rounded-xl text-sm">Load My Team</button>
+          </div>
+          <div id="my-team-output"></div>
+        </div>
       </div>
-    </div>
 
-    <!-- TAB 4: FULL PLAYER EXPECTED POINTS TABLE -->
-    <div id="tab-stats" class="hidden surface-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-      <div class="fpl-purple text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+      <div id="tab-fixtures" class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+        <h2 id="fixtures-heading" class="text-lg font-extrabold mb-4">Fixtures & FDR</h2>
+        <div id="fixtures-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+      </div>
+
+      <div id="tab-stats" class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-100 border-b text-slate-600 text-[11px] uppercase font-extrabold">
+                <th class="py-3 px-3">#</th>
+                <th class="py-3 px-3">Player</th>
+                <th class="py-3 px-3">Club</th>
+                <th class="py-3 px-3">Pos</th>
+                <th class="py-3 px-3">Price</th>
+                <th class="py-3 px-3">Fixture</th>
+                <th class="py-3 px-3">Status</th>
+                <th class="py-3 px-3 text-right">xPts</th>
+              </tr>
+            </thead>
+            <tbody id="predictions-body" class="divide-y"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+
+    <footer class="fpl-purple text-white border-t border-white/10 mt-10">
+      <div class="max-w-7xl mx-auto px-4 py-6 flex flex-wrap items-center justify-between gap-4 text-xs">
         <div>
-          <h2 class="text-lg font-extrabold">Player Expected Points (xPts) Projections</h2>
-          <p class="text-xs text-purple-200">Full statistical rankings across GW+1, 3-GW, and 5-GW horizons</p>
+          <span class="font-extrabold text-sm">Chipped</span> • Support: <span class="text-[#00ff87] font-bold">__SUPPORT_EMAIL__</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs text-[#37003c]">
-          <input id="table-search" type="text" placeholder="Search player or club..." oninput="renderTable()"
-            class="bg-white rounded-lg px-3 py-1.5 font-semibold" />
-          <select id="pos-filter" onchange="renderTable()" class="bg-white rounded-lg px-3 py-1.5 font-bold">
-            <option value="ALL">All Positions</option>
-            <option value="GKP">Goalkeepers</option>
-            <option value="DEF">Defenders</option>
-            <option value="MID">Midfielders</option>
-            <option value="FWD">Forwards</option>
-          </select>
-          <div class="bg-white rounded-lg px-2.5 py-1.5 font-bold flex items-center gap-1">
-            <span>Max £:</span>
-            <input id="price-filter" type="number" step="0.5" value="16.0" onchange="renderTable()" class="w-14 text-right font-extrabold" />
-          </div>
-        </div>
-      </div>
-
-      <div class="overflow-x-auto">
-        <table class="w-full text-left border-collapse text-sm">
-          <thead>
-            <tr class="tbl-head bg-slate-100 border-b border-slate-200 text-slate-600 text-[11px] uppercase font-extrabold">
-              <th class="py-3 px-3">#</th>
-              <th class="py-3 px-3">Player</th>
-              <th class="py-3 px-3">Club</th>
-              <th class="py-3 px-3">Pos</th>
-              <th class="py-3 px-3">Price</th>
-              <th class="py-3 px-3">Next Fixtures</th>
-              <th class="py-3 px-3">Status</th>
-              <th class="py-3 px-3 text-right">xMins</th>
-              <th class="py-3 px-3 text-right">GW+1</th>
-              <th class="py-3 px-3 text-right">3-GW</th>
-              <th class="py-3 px-3 text-right">5-GW</th>
-              <th class="py-3 px-3 text-right">Pts/£m</th>
-            </tr>
-          </thead>
-          <tbody id="predictions-body" class="divide-y divide-slate-200 dark:divide-purple-900"></tbody>
-        </table>
-      </div>
-    </div>
-
-  </main>
-
-  <!-- Professional Footer -->
-  <footer class="fpl-purple text-white border-t border-white/10 mt-10">
-    <div class="max-w-7xl mx-auto px-4 py-8 grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
-      <div class="space-y-2.5">
-        <div class="font-extrabold text-base">Fantasy <span class="text-[#00ff87]">Predictor</span> KE</div>
-        <p class="text-purple-200 leading-relaxed">
-          Data-driven Fantasy Premier League xPts projections, Pro Best XI & individual squad transfer/chip guidance.
-        </p>
-        <div class="flex flex-wrap items-center gap-2 pt-1">
+        <div class="flex items-center gap-2">
           <a href="__WA_LINK__" target="_blank" class="bg-[#25D366] text-white font-extrabold px-3 py-1.5 rounded-lg">WhatsApp Support</a>
-          <a href="__X_LINK__" target="_blank" class="bg-white/15 hover:bg-white/25 text-white font-bold px-3 py-1.5 rounded-lg">Follow on X</a>
-          <button onclick="openHelpModal()" class="bg-white/15 hover:bg-white/25 text-[#00ff87] font-bold px-3 py-1.5 rounded-lg">Quick FAQ</button>
+          <a href="__X_LINK__" target="_blank" class="bg-white/15 px-3 py-1.5 rounded-lg font-bold">X</a>
         </div>
+        <div class="text-[11px] text-purple-300">Independent FPL analytics tool. Not affiliated with the Premier League.</div>
       </div>
+    </footer>
+  </div>
 
-      <div class="space-y-2 bg-black/25 p-4 rounded-xl border border-white/10">
-        <div class="font-extrabold text-[#00ff87]">Rate Our Predictions</div>
-        <div class="flex items-center gap-1.5 text-lg">
-          <button onclick="setRating(1)" id="star-1" class="text-amber-400">★</button>
-          <button onclick="setRating(2)" id="star-2" class="text-amber-400">★</button>
-          <button onclick="setRating(3)" id="star-3" class="text-amber-400">★</button>
-          <button onclick="setRating(4)" id="star-4" class="text-amber-400">★</button>
-          <button onclick="setRating(5)" id="star-5" class="text-amber-400">★</button>
-        </div>
-        <div class="flex gap-2">
-          <input id="feedback-msg" type="text" placeholder="Suggest a feature or leave feedback..."
-            class="flex-1 bg-white/10 border border-white/20 rounded-lg px-2.5 py-1.5 text-white placeholder-purple-300" />
-          <button onclick="sendFeedback()" class="bg-[#00ff87] text-[#37003c] font-extrabold px-3 py-1.5 rounded-lg">Send</button>
-        </div>
-      </div>
-
-      <div class="space-y-2 text-purple-200">
-        <div class="font-extrabold text-white">Contact & Compliance</div>
-        <p>Support Email: <span class="text-[#00ff87] font-bold">__SUPPORT_EMAIL__</span></p>
-        <p class="text-[11px] leading-relaxed">
-          <b>Cookie & Storage Notice:</b> We use essential browser local storage strictly to save your login session, dark mode preference, and Pro unlock receipt for the active Gameweek.
-        </p>
-        <p class="text-[11px] text-purple-300 pt-1 border-t border-white/10">
-          Independent analytics tool. Not affiliated with, endorsed by, or connected to the Premier League or Fantasy Premier League.
-        </p>
-      </div>
-    </div>
-  </footer>
-
-  <!-- Checkout Modal -->
-  <div id="pay-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="surface-card bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl border-2 border-green-500">
+  <!-- PAYMENT MODAL -->
+  <div id="pay-modal" class="hidden fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl border-2 border-green-500">
       <div class="bg-green-600 text-white px-5 py-4 flex justify-between items-center">
-        <span class="font-black text-sm tracking-wide">PRO UNLOCK • KES 20</span>
-        <button onclick="closePayModal()" class="text-white/90 hover:text-white text-lg">✕</button>
+        <span class="font-black text-sm">CHIPPED PRO • KES 20</span>
+        <button onclick="closePayModal()" class="text-lg">✕</button>
       </div>
       <div class="p-5 space-y-4">
-        <div>
-          <h3 class="text-lg font-extrabold">Unlock Pro Bundle (Best XI + My Squad)</h3>
-          <p class="text-xs muted-copy text-slate-600 mt-1">Enter your mobile number to trigger a <b class="text-green-600">KES 20</b> prompt unlocking both the Best XI Pitch and Individual Squad Transfers & Chip Guidance.</p>
-        </div>
-        <input id="mpesa-phone" type="tel" placeholder="e.g. 0712345678"
-          class="input-field w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-base font-bold" />
-        <button id="send-stk-btn" onclick="sendMpesaPrompt()"
-          class="w-full bg-green-600 hover:bg-green-500 text-white font-extrabold py-3 rounded-xl text-sm shadow">
+        <h3 class="text-lg font-extrabold">Unlock Best XI & Individual Squad Advisor</h3>
+        <p class="text-xs text-slate-600">Enter your mobile number to receive a <b>KES 20</b> payment prompt.</p>
+        <input id="mpesa-phone" type="tel" placeholder="0712345678" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-base font-bold" />
+        <button onclick="sendStkPrompt()" class="w-full bg-green-600 hover:bg-green-500 text-white font-extrabold py-3 rounded-xl text-sm">
           Send KES 20 Prompt
         </button>
-        <div id="stk-status-box" class="sub-panel hidden bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-2">
+        <div id="stk-status-box" class="hidden bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-2">
           <div class="flex items-center gap-2">
             <span id="stk-spinner" class="spinner"></span>
-            <p id="stk-status-text" class="text-emerald-600 font-bold"></p>
+            <p id="stk-status-text" class="text-emerald-700 font-bold"></p>
           </div>
-          <button id="demo-confirm-btn" onclick="confirmDemoPay()"
-            class="hidden w-full fpl-purple text-[#00ff87] font-extrabold py-2.5 rounded-lg">
-            [Local Demo] Confirm Payment
+          <button id="demo-confirm-btn" onclick="confirmDemoPay()" class="hidden w-full fpl-purple text-[#00ff87] font-extrabold py-2 rounded-lg">
+            [Demo] Confirm Payment
           </button>
-        </div>
-        <div class="text-center pt-1">
-          <a href="__WA_LINK__" target="_blank" class="text-[11px] font-bold muted-copy text-slate-500 hover:text-green-600 underline">
-            Need help with payment confirmation? Chat on WhatsApp
-          </a>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- User Login / Profile & Payment History Modal -->
-  <div id="auth-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="surface-card bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
-      <div class="fpl-purple text-white px-5 py-4 flex justify-between items-center">
-        <h3 id="auth-modal-title" class="text-base font-extrabold">Fantasy Predictor Account</h3>
-        <button onclick="closeAuthModal()" class="text-white/80 hover:text-white text-lg">✕</button>
-      </div>
-
-      <div id="guest-auth-view" class="p-5 space-y-3">
-        <input id="auth-id" type="text" placeholder="Phone Number or Email"
-          class="input-field w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm font-semibold" />
-        <input id="auth-pass" type="password" placeholder="Password"
-          class="input-field w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm font-semibold" />
-        <input id="auth-team" type="number" placeholder="Optional: Your FPL Manager ID"
-          class="input-field w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm font-semibold" />
-        <p id="auth-error" class="text-xs text-rose-500 font-bold"></p>
-        <div class="grid grid-cols-2 gap-2 pt-1">
-          <button onclick="submitAuth('login')" class="fpl-purple text-white font-extrabold py-2.5 rounded-xl text-sm">Log In</button>
-          <button onclick="submitAuth('register')" class="fpl-gradient text-[#37003c] font-extrabold py-2.5 rounded-xl text-sm">Create Account</button>
-        </div>
-      </div>
-
-      <div id="user-profile-view" class="hidden p-5 space-y-4 text-xs">
-        <div class="sub-panel bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1">
-          <div class="muted-copy text-slate-500">Signed in as</div>
-          <div id="profile-identifier" class="font-extrabold text-sm"></div>
-          <div id="profile-status" class="text-emerald-600 font-bold"></div>
-        </div>
-
-        <div class="space-y-1.5">
-          <label class="font-extrabold">Saved FPL Manager ID</label>
-          <div class="flex gap-2">
-            <input id="profile-team-id" type="number" class="input-field flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 font-bold" />
-            <button onclick="saveProfileTeamId()" class="fpl-purple text-[#00ff87] font-bold px-3 py-2 rounded-lg">Save</button>
-          </div>
-        </div>
-
-        <div>
-          <div class="font-extrabold mb-1.5">Payment History</div>
-          <div id="payment-history-list" class="space-y-1.5 max-h-32 overflow-y-auto"></div>
-        </div>
-
-        <button onclick="logoutUser()" class="w-full bg-rose-100 hover:bg-rose-200 text-rose-700 font-extrabold py-2.5 rounded-xl">
-          Sign Out
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Quick FAQ Modal -->
-  <div id="help-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="surface-card bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
-      <div class="fpl-purple text-white px-5 py-4 flex justify-between items-center">
-        <h3 class="text-base font-extrabold">Quick FAQ</h3>
-        <button onclick="document.getElementById('help-modal').classList.add('hidden')" class="text-white/80 hover:text-white text-lg">✕</button>
-      </div>
-      <div class="p-5 space-y-3 text-xs leading-relaxed">
-        <div>
-          <div class="font-extrabold">Where is my FPL Manager ID?</div>
-          <p class="muted-copy text-slate-600">Check your FPL Points page URL: <code>fantasy.premierleague.com/entry/<b>YOUR_ID</b>/event/...</code>.</p>
-        </div>
-        <div>
-          <div class="font-extrabold">How does Pro unlock work?</div>
-          <p class="muted-copy text-slate-600">One KES 20 unlock per active Gameweek activates both the Best XI Pitch and Individual Squad Transfers & Chip Guidance.</p>
         </div>
       </div>
     </div>
@@ -841,50 +766,10 @@ def index():
   <script>
     let allPlayers = [];
     let currentGw = 1;
-    let horizon = 1;
-    let deadlineIso = "";
-    let authToken = localStorage.getItem("fpl_token") || "";
-    let activeRefId = localStorage.getItem("fpl_pro_ref") || "";
+    let authToken = localStorage.getItem("chipped_token") || "";
+    let activeRefId = localStorage.getItem("chipped_pro_ref") || "";
     let pollTimer = null;
-    let selectedRating = 5;
-    let isLoggedIn = false;
     let isProUnlocked = false;
-
-    const CLUB_COLORS = {
-      ARS: ["#EF0107", "#FFFFFF"], AVL: ["#670E36", "#95BFE5"], BOU: ["#DA291C", "#000000"],
-      BRE: ["#E30613", "#FFFFFF"], BHA: ["#0057B8", "#FFFFFF"], BUR: ["#6C1D45", "#99D6EA"],
-      CHE: ["#034694", "#FFFFFF"], CRY: ["#1B458F", "#C4122E"], EVE: ["#003399", "#FFFFFF"],
-      FUL: ["#FFFFFF", "#000000"], IPS: ["#0033A0", "#FFFFFF"], LEI: ["#003090", "#FDBE11"],
-      LIV: ["#C8102E", "#F6EB61"], MCI: ["#6CABDD", "#FFFFFF"], MUN: ["#DA291C", "#000000"],
-      NEW: ["#241F20", "#FFFFFF"], NFO: ["#DD0000", "#FFFFFF"], SOU: ["#D71920", "#FFFFFF"],
-      TOT: ["#FFFFFF", "#132257"], WHU: ["#7A263A", "#1BB1E7"], WOL: ["#FDB913", "#231F20"],
-      LEE: ["#FFFFFF", "#1D428A"], SUN: ["#EB172B", "#FFFFFF"]
-    };
-
-    function applyTheme(dark) {
-      document.body.classList.toggle("dark-mode", dark);
-      localStorage.setItem("fpl_dark_mode", dark ? "1" : "0");
-      document.getElementById("theme-btn").innerText = dark ? "☀️ Light" : "🌙 Dark";
-    }
-
-    function toggleDarkMode() {
-      applyTheme(!document.body.classList.contains("dark-mode"));
-    }
-
-    window.addEventListener("scroll", () => {
-      document.getElementById("back-to-top").classList.toggle("hidden", window.scrollY < 320);
-    });
-
-    function jerseySvg(teamShort, isGk) {
-      const colors = isGk ? ["#1e293b", "#00ff87"] : (CLUB_COLORS[teamShort] || ["#37003c", "#00ff87"]);
-      return `
-        <svg viewBox="0 0 64 56" class="w-11 h-10 mx-auto drop-shadow">
-          <path d="M16 6 L24 2 L40 2 L48 6 L60 16 L52 25 L46 20 L46 52 L18 52 L18 20 L12 25 L4 16 Z"
-                fill="${colors[0]}" stroke="${colors[1]}" stroke-width="2.5" />
-          <path d="M24 2 Q32 10 40 2" fill="none" stroke="${colors[1]}" stroke-width="2.5" />
-        </svg>
-      `;
-    }
 
     function showToast(msg) {
       const t = document.getElementById("toast");
@@ -899,142 +784,96 @@ def index():
         : { "Content-Type": "application/json" };
     }
 
+    function setAuthMode(mode) {
+      const isReg = mode === "register";
+      document.getElementById("gate-register-form").classList.toggle("hidden", !isReg);
+      document.getElementById("gate-login-form").classList.toggle("hidden", isReg);
+      document.getElementById("mode-register-btn").className = isReg ? "py-2 rounded-lg tab-active" : "py-2 rounded-lg text-white/80";
+      document.getElementById("mode-login-btn").className = !isReg ? "py-2 rounded-lg tab-active" : "py-2 rounded-lg text-white/80";
+    }
+
+    async function requestOtp() {
+      const phone = document.getElementById("reg-phone").value.trim();
+      const res = await fetch("/api/auth/request-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone })
+      });
+      const data = await res.json();
+      document.getElementById("gate-error").innerText = data.ok ? "" : data.error;
+      if (data.ok) {
+        document.getElementById("otp-hint").innerText = data.message;
+        if (data.dev_otp) document.getElementById("reg-otp").value = data.dev_otp;
+      }
+    }
+
+    async function submitRegister() {
+      const phone = document.getElementById("reg-phone").value.trim();
+      const otp = document.getElementById("reg-otp").value.trim();
+      const password = document.getElementById("reg-password").value;
+      const fpl_team_id = parseInt(document.getElementById("reg-team-id").value) || null;
+      const res = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone, otp, password, fpl_team_id })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        document.getElementById("gate-error").innerText = data.error;
+        return;
+      }
+      authToken = data.token;
+      localStorage.setItem("chipped_token", authToken);
+      await enterApp(data.user);
+    }
+
+    async function submitLogin() {
+      const identifier = document.getElementById("login-id").value.trim();
+      const password = document.getElementById("login-pass").value;
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier, password })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        document.getElementById("login-error").innerText = data.error;
+        return;
+      }
+      authToken = data.token;
+      localStorage.setItem("chipped_token", authToken);
+      await enterApp(data.user);
+    }
+
+    function logoutUser() {
+      localStorage.removeItem("chipped_token");
+      authToken = "";
+      isProUnlocked = false;
+      document.getElementById("app-shell").classList.add("hidden");
+      document.getElementById("entry-auth-gate").classList.remove("hidden");
+    }
+
+    async function enterApp(user) {
+      document.getElementById("entry-auth-gate").classList.add("hidden");
+      document.getElementById("app-shell").classList.remove("hidden");
+      document.getElementById("user-badge").innerText = `👤 ${user.identifier}`;
+      if (user.fpl_team_id) document.getElementById("manager-id-input").value = user.fpl_team_id;
+      await loadAll(false);
+      if (user.paid_gw >= currentGw) await unlockProFeatures();
+    }
+
     function switchTab(tabName) {
       ["best-xi", "my-team", "fixtures", "stats"].forEach(name => {
         document.getElementById(`tab-${name}`).classList.toggle("hidden", name !== tabName);
         const btn = document.getElementById(`nav-${name}`);
-        if (name === tabName) {
-          btn.classList.add("tab-active");
-          btn.classList.remove("text-white/85");
-        } else {
-          btn.classList.remove("tab-active");
-          btn.classList.add("text-white/85");
-        }
+        btn.className = name === tabName ? "px-4 py-2 rounded-lg tab-active" : "px-4 py-2 rounded-lg text-white/85 hover:bg-white/10";
       });
     }
 
     function openPayModal() { document.getElementById("pay-modal").classList.remove("hidden"); }
     function closePayModal() { document.getElementById("pay-modal").classList.add("hidden"); }
-    function openHelpModal() { document.getElementById("help-modal").classList.remove("hidden"); }
-    function openAccountOrAuth() {
-      document.getElementById("auth-modal").classList.remove("hidden");
-      document.getElementById("guest-auth-view").classList.toggle("hidden", isLoggedIn);
-      document.getElementById("user-profile-view").classList.toggle("hidden", !isLoggedIn);
-      document.getElementById("auth-modal-title").innerText = isLoggedIn ? "My Profile & Receipts" : "Fantasy Predictor Account";
-    }
-    function closeAuthModal() { document.getElementById("auth-modal").classList.add("hidden"); }
 
-    function shareWhatsApp() {
-      const top3 = allPlayers.slice(0, 3).map(p => `${p.name} (${p.xPts} xPts)`).join(", ");
-      const msg = encodeURIComponent(`GW ${currentGw} FPL Best XI & top xPts picks (${top3}) on Fantasy Predictor: ${window.location.origin}`);
-      window.open(`https://wa.me/?text=${msg}`, "_blank");
-    }
-
-    function setRating(n) {
-      selectedRating = n;
-      for (let i = 1; i <= 5; i++) {
-        document.getElementById(`star-${i}`).className = i <= n ? "text-amber-400" : "text-purple-400";
-      }
-    }
-
-    async function sendFeedback() {
-      const message = document.getElementById("feedback-msg").value.trim();
-      await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rating: selectedRating, message })
-      });
-      document.getElementById("feedback-msg").value = "";
-      showToast("Thank you! Your rating & feedback were recorded.");
-    }
-
-    function updateCountdown() {
-      if (!deadlineIso) return;
-      const diff = new Date(deadlineIso).getTime() - Date.now();
-      const el = document.getElementById("deadline-timer");
-      if (diff <= 0) {
-        el.innerText = "GAMEWEEK LIVE";
-        return;
-      }
-      const d = Math.floor(diff / 86400000);
-      const h = Math.floor((diff % 86400000) / 3600000);
-      const m = Math.floor((diff % 3600000) / 60000);
-      el.innerText = `${d}d ${h}h ${m}m`;
-    }
-    setInterval(updateCountdown, 30000);
-
-    async function submitAuth(mode) {
-      const identifier = document.getElementById("auth-id").value.trim();
-      const password = document.getElementById("auth-pass").value;
-      const fpl_team_id = parseInt(document.getElementById("auth-team").value) || null;
-      const res = await fetch(`/api/auth/${mode}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ identifier, password, fpl_team_id })
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        document.getElementById("auth-error").innerText = data.error;
-        return;
-      }
-      authToken = data.token;
-      localStorage.setItem("fpl_token", authToken);
-      closeAuthModal();
-      showToast("Signed in!");
-      checkUserSession();
-    }
-
-    async function saveProfileTeamId() {
-      const tid = parseInt(document.getElementById("profile-team-id").value) || null;
-      await fetch("/api/auth/profile", {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({ fpl_team_id: tid })
-      });
-      if (tid) document.getElementById("manager-id-input").value = tid;
-      showToast("FPL Manager ID saved to your profile!");
-    }
-
-    function logoutUser() {
-      localStorage.removeItem("fpl_token");
-      authToken = "";
-      isLoggedIn = false;
-      document.getElementById("auth-btn").innerText = "Sign In";
-      closeAuthModal();
-      showToast("Signed out.");
-    }
-
-    async function checkUserSession() {
-      if (!authToken) return;
-      const res = await fetch("/api/auth/me", { headers: authHeaders() });
-      const data = await res.json();
-      if (data.authenticated) {
-        isLoggedIn = true;
-        document.getElementById("auth-btn").innerText = `👤 ${data.user.identifier}`;
-        document.getElementById("profile-identifier").innerText = data.user.identifier;
-        document.getElementById("profile-status").innerText =
-          data.user.paid_gw >= currentGw ? `Pro Active for Gameweek ${currentGw} ✓` : "Free Plan (Upgrade for KES 20)";
-        if (data.user.fpl_team_id) {
-          document.getElementById("manager-id-input").value = data.user.fpl_team_id;
-          document.getElementById("profile-team-id").value = data.user.fpl_team_id;
-        }
-        const histEl = document.getElementById("payment-history-list");
-        histEl.innerHTML = (data.payments && data.payments.length)
-          ? data.payments.map(p => `
-              <div class="sub-panel bg-slate-50 border border-slate-200 rounded-lg p-2 flex justify-between">
-                <span>GW ${p.gw} • Ref <b>${p.ref_id}</b></span>
-                <span class="font-extrabold ${p.status === 'PAID' ? 'text-emerald-600' : 'text-amber-500'}">KES ${p.amount} (${p.status})</span>
-              </div>
-            `).join("")
-          : `<div class="muted-copy text-slate-400">No payments recorded yet.</div>`;
-
-        if (data.user.paid_gw >= currentGw) {
-          await unlockProFeatures();
-        }
-      }
-    }
-
-    async function sendMpesaPrompt() {
+    async function sendStkPrompt() {
       const phone = document.getElementById("mpesa-phone").value.trim();
       const res = await fetch("/api/pay/stk-push", {
         method: "POST",
@@ -1046,19 +885,17 @@ def index():
       const txt = document.getElementById("stk-status-text");
       const demoBtn = document.getElementById("demo-confirm-btn");
       box.classList.remove("hidden");
-
       if (!data.ok) {
         document.getElementById("stk-spinner").classList.add("hidden");
-        txt.className = "text-rose-500 font-bold";
+        txt.className = "text-rose-600 font-bold";
         txt.innerText = data.error;
         return;
       }
       document.getElementById("stk-spinner").classList.remove("hidden");
       activeRefId = data.ref_id;
-      localStorage.setItem("fpl_pro_ref", activeRefId);
-      txt.className = "text-emerald-600 font-bold";
+      localStorage.setItem("chipped_pro_ref", activeRefId);
+      txt.className = "text-emerald-700 font-bold";
       txt.innerText = data.message;
-
       if (data.mode === "DEMO") {
         demoBtn.classList.remove("hidden");
       } else {
@@ -1070,7 +907,7 @@ def index():
             clearInterval(pollTimer);
             await unlockProFeatures();
             closePayModal();
-            showToast("Payment confirmed! Best XI & Squad Guidance unlocked.");
+            showToast("Chipped Pro unlocked!");
           }
         }, 2500);
       }
@@ -1080,7 +917,7 @@ def index():
       await fetch(`/api/pay/demo-confirm/${activeRefId}`, { method: "POST" });
       await unlockProFeatures();
       closePayModal();
-      showToast("Pro Unlocked! Best XI & Individual Squad Guidance active.");
+      showToast("Chipped Pro unlocked!");
     }
 
     async function unlockProFeatures() {
@@ -1094,338 +931,119 @@ def index():
       await loadOptimalXI();
     }
 
-    function setHorizon(h) {
-      horizon = h;
-      [1, 3, 5].forEach(val => {
-        const btn = document.getElementById(`h-btn-${val}`);
-        btn.className = val === h ? "px-2.5 py-1 rounded tab-active" : "px-2.5 py-1 rounded text-white/80 hover:text-white";
-      });
-      document.getElementById("xi-horizon-text").innerText = h === 1 ? "GW+1" : `Next ${h} GWs`;
-      loadAll(false);
-    }
-
-    async function syncNow() {
-      showToast("Syncing official Premier League data & automated lineup scan...");
-      await loadAll(true);
-      showToast("Live FPL stats & automated adjustments updated!");
-    }
-
-    function renderPitchRows(playersList, pitchElId) {
-      const rows = ["GKP", "DEF", "MID", "FWD"];
-      const container = document.getElementById(pitchElId);
-      container.innerHTML = rows.map(pos => {
-        const group = playersList.filter(p => p.pos === pos);
-        if (!group.length) return "";
-        return `
-          <div class="flex flex-wrap justify-center gap-2 sm:gap-4">
-            ${group.map(p => `
-              <div class="w-24 sm:w-28 text-center relative group">
-                ${p.is_captain ? '<span class="absolute top-0 right-2 bg-[#37003c] text-[#00ff87] border border-[#00ff87] text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center shadow-md z-10">C</span>' : ''}
-                ${p.is_vice ? '<span class="absolute top-0 right-2 bg-[#37003c] text-white text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center shadow-md z-10">V</span>' : ''}
-                ${jerseySvg(p.team, p.pos === "GKP")}
-                <div class="mt-1 rounded-lg overflow-hidden shadow-md border border-black/15">
-                  <div class="bg-[#37003c] text-white font-extrabold text-[11px] px-1.5 py-0.5 truncate">
-                    ${p.name}
-                  </div>
-                  <div class="bg-white text-[#37003c] text-[10px] font-bold px-1 py-0.5 truncate">
-                    ${p.fixture} • £${p.price}m
-                  </div>
-                  <div class="fdr-${p.fdr || 3} font-black text-xs py-0.5">
-                    ${p.display_pts} pts
-                  </div>
-                </div>
-              </div>
-            `).join("")}
-          </div>
-        `;
-      }).join("");
-    }
-
     async function loadOptimalXI() {
       if (!isProUnlocked) return;
-      const res = await fetch(`/api/optimal-xi?horizon=${horizon}&ref_id=${activeRefId}`, { headers: authHeaders() });
+      const res = await fetch(`/api/optimal-xi?horizon=1&ref_id=${activeRefId}`, { headers: authHeaders() });
       const data = await res.json();
       if (data.locked || !data.lineup) return;
-
-      document.getElementById("xi-metrics").innerHTML = `
-        <div class="text-[#00ff87] font-black text-xl">${data.projected_xpts} xPts</div>
-        <div class="text-[11px] text-purple-200">Formation ${data.formation} • Squad Cost £${data.total_cost}m</div>
-      `;
-      renderPitchRows(data.lineup, "best-xi-pitch");
-    }
-
-    function renderFixtures(fixtures, gw) {
-      document.getElementById("fixtures-heading").innerText = `Gameweek ${gw} Fixtures & Difficulty Ratings`;
-      const grid = document.getElementById("fixtures-grid");
-      if (!fixtures || !fixtures.length) {
-        grid.innerHTML = `<div class="text-xs muted-copy text-slate-500">No fixtures found for Gameweek ${gw}.</div>`;
-        return;
-      }
-      grid.innerHTML = fixtures.map(f => {
-        const dt = f.kickoff_time
-          ? new Date(f.kickoff_time).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-          : "Kickoff TBD";
-        const scoreText = (f.home_score !== null && f.away_score !== null)
-          ? `${f.home_score} - ${f.away_score}`
-          : "VS";
-        return `
-          <div class="sub-panel bg-slate-50 border border-slate-200 rounded-xl p-3.5 hover:border-[#00ff87] transition">
-            <div class="text-[11px] font-bold muted-copy text-slate-500 mb-2 flex justify-between">
-              <span>${dt}</span>
-              <span>GW ${gw}</span>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex-1 text-right">
-                <div class="font-extrabold text-sm">${f.home_team}</div>
-                <span class="inline-block mt-1 text-[10px] font-extrabold px-2 py-0.5 rounded fdr-${f.home_fdr}">FDR ${f.home_fdr}</span>
-              </div>
-              <div class="px-3 py-1.5 rounded-lg bg-[#37003c] text-white font-black text-xs">
-                ${scoreText}
-              </div>
-              <div class="flex-1 text-left">
-                <div class="font-extrabold text-sm">${f.away_team}</div>
-                <span class="inline-block mt-1 text-[10px] font-extrabold px-2 py-0.5 rounded fdr-${f.away_fdr}">FDR ${f.away_fdr}</span>
-              </div>
-            </div>
-          </div>
-        `;
+      document.getElementById("xi-metrics").innerHTML = `<div class="text-[#00ff87] font-black text-xl">${data.projected_xpts} xPts</div><div class="text-[11px] text-purple-200">${data.formation} • £${data.total_cost}m</div>`;
+      const rows = ["GKP", "DEF", "MID", "FWD"];
+      document.getElementById("best-xi-pitch").innerHTML = rows.map(pos => {
+        const grp = data.lineup.filter(p => p.pos === pos);
+        if (!grp.length) return "";
+        return `<div class="flex flex-wrap justify-center gap-3">${grp.map(p => `
+          <div class="w-24 text-center rounded-lg overflow-hidden shadow border border-black/15">
+            <div class="bg-[#37003c] text-white font-extrabold text-[11px] px-1.5 py-1 truncate">${p.name} ${p.is_captain ? '(C)' : p.is_vice ? '(V)' : ''}</div>
+            <div class="bg-white text-[#37003c] text-[10px] font-bold px-1 py-0.5">${p.fixture} • £${p.price}m</div>
+            <div class="fdr-${p.fdr || 3} font-black text-xs py-0.5">${p.display_pts} pts</div>
+          </div>`).join("")}</div>`;
       }).join("");
-    }
-
-    function renderHighlights(players) {
-      if (!players.length) return;
-      const captain = players[0];
-      const diff = players.find(p => p.id !== captain.id && p.ownership < 12.0 && p.xPts >= 4.0) || players[1];
-      const valuePick = [...players]
-        .filter(p => p.id !== captain.id && p.id !== diff.id && p.xPts >= 4.0)
-        .sort((a, b) => b.value - a.value)[0] || players[2];
-
-      document.getElementById("highlights-grid").innerHTML = `
-        <div class="bg-white/10 backdrop-blur border border-white/15 rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span class="text-[10px] font-extrabold uppercase tracking-wider bg-[#00ff87] text-[#37003c] px-2 py-0.5 rounded">#1 Captain Pick</span>
-            <div class="text-lg font-extrabold text-white mt-1">${captain.name} <span class="text-xs font-normal text-purple-200">(${captain.team})</span></div>
-            <div class="text-xs text-purple-200">${captain.fixture} • ${captain.ownership}% Selected</div>
-          </div>
-          <div class="text-right">
-            <div class="text-2xl font-black text-[#00ff87]">${captain.xPts}</div>
-            <div class="text-[10px] uppercase text-purple-200 font-bold">xPts</div>
-          </div>
-        </div>
-        <div class="bg-white/10 backdrop-blur border border-white/15 rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span class="text-[10px] font-extrabold uppercase tracking-wider bg-[#02efff] text-[#37003c] px-2 py-0.5 rounded">Top Differential (&lt;12%)</span>
-            <div class="text-lg font-extrabold text-white mt-1">${diff.name} <span class="text-xs font-normal text-purple-200">(${diff.team})</span></div>
-            <div class="text-xs text-purple-200">${diff.fixture} • ${diff.ownership}% Selected</div>
-          </div>
-          <div class="text-right">
-            <div class="text-2xl font-black text-[#02efff]">${diff.xPts}</div>
-            <div class="text-[10px] uppercase text-purple-200 font-bold">xPts</div>
-          </div>
-        </div>
-        <div class="bg-white/10 backdrop-blur border border-white/15 rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span class="text-[10px] font-extrabold uppercase tracking-wider bg-amber-300 text-[#37003c] px-2 py-0.5 rounded">Best Budget Value</span>
-            <div class="text-lg font-extrabold text-white mt-1">${valuePick.name} <span class="text-xs font-normal text-purple-200">(£${valuePick.price}m)</span></div>
-            <div class="text-xs text-purple-200">${valuePick.fixture} • ${valuePick.value} Pts/£m</div>
-          </div>
-          <div class="text-right">
-            <div class="text-2xl font-black text-amber-300">${valuePick.xPts}</div>
-            <div class="text-[10px] uppercase text-purple-200 font-bold">xPts</div>
-          </div>
-        </div>
-      `;
     }
 
     async function loadAll(refresh = false) {
-      const res = await fetch(`/api/predictions?horizon=${horizon}&refresh=${refresh}`);
+      const res = await fetch(`/api/predictions?horizon=1&refresh=${refresh}`);
       const data = await res.json();
       allPlayers = data.predictions || [];
       currentGw = data.gameweek;
-      deadlineIso = data.deadline_time;
-
       document.getElementById("gw-badge").innerText = `GAMEWEEK ${data.gameweek}`;
-      document.getElementById("sync-status").innerText = `Live API Synced: ${data.last_updated}`;
-      updateCountdown();
+      document.getElementById("sync-status").innerText = `Synced: ${data.last_updated}`;
 
-      renderHighlights(allPlayers);
-      renderFixtures(data.gw_fixtures, data.gameweek);
-      renderAutoLeaks(data.auto_detected_leaks, data.recent_leak_logs);
-      renderInjuryFeed(data.injury_feed);
-      renderTable();
-
-      await checkUserSession();
-      if (activeRefId) {
-        const st = await (await fetch(`/api/pay/status/${activeRefId}`, { headers: authHeaders() })).json();
-        if (st.paid) await unlockProFeatures();
+      const cap = allPlayers[0];
+      const diff = allPlayers.find(p => p.id !== cap?.id && p.ownership < 12.0) || allPlayers[1];
+      const val = [...allPlayers].sort((a, b) => b.value - a.value)[0] || allPlayers[2];
+      if (cap && diff && val) {
+        document.getElementById("highlights-grid").innerHTML = [
+          ["#1 Captain", cap, "text-[#00ff87]"],
+          ["Differential", diff, "text-[#02efff]"],
+          ["Best Value", val, "text-amber-300"]
+        ].map(([label, p, cls]) => `
+          <div class="bg-white/10 border border-white/15 rounded-2xl p-4 flex justify-between items-center">
+            <div><span class="text-[10px] font-extrabold uppercase bg-white/15 px-2 py-0.5 rounded">${label}</span><div class="text-lg font-extrabold mt-1">${p.name} <span class="text-xs font-normal text-purple-200">(${p.team})</span></div><div class="text-xs text-purple-200">${p.fixture} • £${p.price}m</div></div>
+            <div class="text-right"><div class="text-2xl font-black ${cls}">${p.xPts}</div><div class="text-[10px] uppercase text-purple-200">xPts</div></div>
+          </div>`).join("");
       }
-    }
 
-    function renderAutoLeaks(autoList, webhookLogs) {
-      const el = document.getElementById("active-leaks-list");
-      const combined = [
-        ...(autoList || []),
-        ...(webhookLogs || []).map(l => ({ player_name: l.player_name, status: l.status, source: l.source }))
-      ];
-      el.innerHTML = combined.length
-        ? combined.slice(0, 8).map(l => `
-            <div class="sub-panel bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 flex justify-between items-center">
-              <span><b>${l.player_name}</b> <span class="muted-copy text-slate-500">(${l.source})</span></span>
-              <span class="bg-[#37003c] text-[#00ff87] text-[10px] font-extrabold px-2 py-0.5 rounded">${l.status}</span>
-            </div>
-          `).join("")
-        : `<div class="muted-copy text-slate-400">No flagged or leaked lineup changes detected right now.</div>`;
-    }
+      document.getElementById("fixtures-grid").innerHTML = (data.gw_fixtures || []).map(f => `
+        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs">
+          <span class="font-extrabold">${f.home_team} <span class="px-1.5 py-0.5 rounded fdr-${f.home_fdr}">${f.home_fdr}</span></span>
+          <span class="font-black text-slate-400">VS</span>
+          <span class="font-extrabold"><span class="px-1.5 py-0.5 rounded fdr-${f.away_fdr}">${f.away_fdr}</span> ${f.away_team}</span>
+        </div>`).join("");
 
-    function renderInjuryFeed(feed) {
-      document.getElementById("injury-feed").innerHTML = (feed || []).map(p => `
-        <div class="sub-panel bg-slate-50 border border-slate-200 rounded-xl p-2.5">
-          <div class="flex justify-between font-extrabold">
-            <span>${p.name} <span class="muted-copy text-slate-500">(${p.team})</span></span>
-            <span class="text-rose-500">${p.avail_tag}</span>
-          </div>
-          <p class="muted-copy text-slate-600 mt-0.5 leading-snug">${p.news}</p>
-        </div>
-      `).join("");
-    }
-
-    function renderTable() {
-      const pos = document.getElementById("pos-filter").value;
-      const maxPrice = parseFloat(document.getElementById("price-filter").value) || 16.0;
-      const q = document.getElementById("table-search").value.toLowerCase();
-
-      const filtered = allPlayers.filter(p =>
-        (pos === "ALL" || p.pos === pos) &&
-        p.price <= maxPrice &&
-        (p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q))
-      ).slice(0, 50);
-
-      document.getElementById("predictions-body").innerHTML = filtered.map((p, idx) => {
-        const badge = p.avail_tag.includes("AUTO")
-          ? "bg-amber-100 text-amber-800 border border-amber-300"
-          : p.avail_tag === "FIT" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800";
-        return `
-          <tr class="tbl-row hover:bg-purple-50/60">
-            <td class="py-2.5 px-3 muted-copy text-slate-400 font-bold text-xs">${idx + 1}</td>
-            <td class="py-2.5 px-3 font-extrabold">${p.name}</td>
-            <td class="py-2.5 px-3 muted-copy font-semibold text-slate-600">${p.team}</td>
-            <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-slate-200 text-[#37003c] text-[11px] font-extrabold">${p.pos}</span></td>
-            <td class="py-2.5 px-3 font-bold">£${p.price.toFixed(1)}m</td>
-            <td class="py-2.5 px-3 text-xs font-semibold">${horizon === 1 ? p.fixture : p.horizon_fixtures}</td>
-            <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded text-[11px] font-bold ${badge}">${p.avail_tag}</span></td>
-            <td class="py-2.5 px-3 text-right font-semibold text-xs">${p.xMins}</td>
-            <td class="py-2.5 px-3 text-right font-black">${p.xPts.toFixed(1)}</td>
-            <td class="py-2.5 px-3 text-right font-bold text-sky-500">${p.xPts_3gw.toFixed(1)}</td>
-            <td class="py-2.5 px-3 text-right font-bold text-purple-400">${p.xPts_5gw.toFixed(1)}</td>
-            <td class="py-2.5 px-3 text-right text-xs muted-copy font-bold text-slate-500">${p.value.toFixed(2)}</td>
-          </tr>
-        `;
-      }).join("");
+      document.getElementById("predictions-body").innerHTML = allPlayers.slice(0, 50).map((p, i) => `
+        <tr class="hover:bg-purple-50/60">
+          <td class="py-2 px-3 text-slate-400 font-bold text-xs">${i + 1}</td>
+          <td class="py-2 px-3 font-extrabold">${p.name}</td>
+          <td class="py-2 px-3 text-slate-600 font-semibold">${p.team}</td>
+          <td class="py-2 px-3 font-bold text-xs">${p.pos}</td>
+          <td class="py-2 px-3 font-bold">£${p.price.toFixed(1)}m</td>
+          <td class="py-2 px-3 text-xs font-semibold">${p.fixture}</td>
+          <td class="py-2 px-3 text-xs font-bold">${p.avail_tag}</td>
+          <td class="py-2 px-3 text-right font-black">${p.xPts.toFixed(1)}</td>
+        </tr>`).join("");
     }
 
     async function analyzeMyTeam() {
       const id = document.getElementById("manager-id-input").value;
       if (!id) return showToast("Enter your FPL Manager ID first.");
-      const out = document.getElementById("my-team-output");
-      out.innerHTML = `<div class="flex items-center gap-2 text-xs font-bold"><span class="spinner"></span> Loading official FPL squad #${id}...</div>`;
-
-      const res = await fetch(`/api/my-team/${id}?horizon=${horizon}&ref_id=${activeRefId}`, { headers: authHeaders() });
+      const res = await fetch(`/api/my-team/${id}?horizon=1&ref_id=${activeRefId}`, { headers: authHeaders() });
       const data = await res.json();
-      if (data.locked) {
-        document.getElementById("team-locked-box").classList.remove("hidden");
-        document.getElementById("team-unlocked-box").classList.add("hidden");
-        return;
-      }
-      if (data.error) {
-        out.innerHTML = `<span class="text-rose-500 font-bold text-xs">${data.error}</span>`;
-        return;
-      }
-
+      if (data.error) return showToast(data.error);
       const chip = data.chip_recommendation || {};
-      const rules = data.rules_summary || {};
-      const transfersHtml = data.recommended_transfers.length
-        ? data.recommended_transfers.map(t => `
-            <div class="sub-panel flex flex-wrap items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-xs gap-2">
-              <div>
-                <span class="text-rose-500 font-extrabold">SELL ${t.sell_name}</span> (£${t.sell_price}m • ${t.sell_pts} xPts • ${t.sell_reason})
-                <span class="mx-2 muted-copy font-bold">→</span>
-                <span class="text-emerald-600 font-extrabold">BUY ${t.buy_name}</span> (£${t.buy_price}m • ${t.buy_pts} xPts • ${t.buy_fixture})
-                <div class="text-[11px] muted-copy text-slate-500 mt-0.5">${t.hit_verdict}</div>
-              </div>
-              <span class="bg-[#37003c] text-[#00ff87] font-extrabold px-2.5 py-1 rounded-lg">+${t.gain} xPts</span>
-            </div>
-          `).join("")
-        : `<div class="sub-panel bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs font-semibold">Your squad has no urgent problem spots—banking your 1 free transfer (up to 5 max) is the cleanest play.</div>`;
-
-      const starters = data.squad.filter(p => p.squad_slot <= 11);
-      const bench = data.squad.filter(p => p.squad_slot > 11);
-
-      out.innerHTML = `
-        <div class="space-y-5">
-          <div class="flex flex-wrap items-center justify-between fpl-purple text-white rounded-2xl p-4 text-xs">
-            <div>
-              <div class="font-extrabold text-base">${data.team_name} <span class="text-purple-200 font-normal">(${data.manager_name})</span></div>
-              <div class="text-purple-200 mt-0.5">${data.season_half} • Bank: <b class="text-[#00ff87]">£${data.bank}m</b> • Bench xPts: <b>${data.bench_xpts}</b> • Rank: <b>${data.overall_rank ? data.overall_rank.toLocaleString() : 'N/A'}</b></div>
-            </div>
-            <div class="text-right">
-              <div class="text-[#00ff87] font-black text-xl">${data.projected_squad_pts} xPts</div>
-              <div class="text-[11px] text-purple-200">Projected Starting XI</div>
-            </div>
+      const tHtml = (data.recommended_transfers || []).map(t => `
+        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs flex justify-between items-center">
+          <span><b class="text-rose-600">SELL ${t.sell_name}</b> → <b class="text-emerald-600">BUY ${t.buy_name}</b> (${t.hit_verdict})</span>
+          <span class="bg-[#37003c] text-[#00ff87] font-extrabold px-2.5 py-1 rounded">+${t.gain} xPts</span>
+        </div>`).join("");
+      document.getElementById("my-team-output").innerHTML = `
+        <div class="space-y-3 text-xs">
+          <div class="fpl-purple text-white rounded-xl p-4 flex justify-between items-center">
+            <div><div class="font-extrabold text-base">${data.team_name}</div><div class="text-purple-200">Bank: £${data.bank}m • ${data.season_half}</div></div>
+            <div class="text-[#00ff87] font-black text-xl">${data.projected_squad_pts} xPts</div>
           </div>
-
-          <!-- Individual Chip & Transfer Guidance Based on FPL Rules -->
-          <div class="sub-panel bg-slate-50 border-2 border-[#00ff87]/60 rounded-2xl p-4 space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-black uppercase text-[#00ff87] bg-[#37003c] px-2.5 py-1 rounded-lg">
-                Recommended Move / Chip: ${chip.action || "1 Free Transfer"}
-              </span>
-              <span class="text-[11px] font-bold">TC Ceiling Pick: <b>${chip.top_tc_candidate || "N/A"}</b></span>
-            </div>
-            <p class="text-xs leading-relaxed">${chip.reason || ""}</p>
-            <div class="pt-2 border-t border-slate-200 dark:border-purple-900 text-[11px] muted-copy text-slate-600 space-y-1">
-              <div><b>Transfers & Hits:</b> ${rules.ft_rule || ""}</div>
-              <div><b>Chips:</b> ${rules.chip_rule || ""}</div>
-            </div>
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1">
+            <div class="font-black text-[#37003c]">Recommended: ${chip.action || "1 Free Transfer"}</div>
+            <p>${chip.reason || ""}</p>
+            <p class="text-[11px] text-slate-500">${(data.rules_summary || {}).ft_rule || ""} • ${(data.rules_summary || {}).chip_rule || ""}</p>
           </div>
-
-          <div class="space-y-2">
-            <div class="text-xs font-extrabold uppercase">Targeted Transfer Options (Within £${data.bank}m Bank & Max 3/Club)</div>
-            ${transfersHtml}
-          </div>
-
-          <div id="my-squad-pitch" class="fpl-pitch rounded-2xl p-4 sm:p-6 border-2 border-[#008744] space-y-4"></div>
-
-          <div class="sub-panel bg-slate-100 border border-slate-200 rounded-2xl p-4">
-            <div class="text-xs font-extrabold uppercase muted-copy text-slate-600 mb-2.5">Substitutes Bench (${data.bench_xpts} Combined xPts)</div>
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              ${bench.map(b => `
-                <div class="surface-card bg-white border border-slate-200 rounded-xl p-2.5 text-center shadow-sm">
-                  <div class="text-[10px] font-extrabold muted-copy text-slate-500">${b.pos} • ${b.team}</div>
-                  <div class="font-extrabold truncate my-0.5">${b.name}</div>
-                  <div class="text-emerald-600 font-black">${b.display_pts} xPts</div>
-                </div>
-              `).join("")}
-            </div>
-          </div>
-        </div>
-      `;
-      renderPitchRows(starters, "my-squad-pitch");
+          ${tHtml}
+        </div>`;
     }
 
-    applyTheme(localStorage.getItem("fpl_dark_mode") === "1");
-    setInterval(() => loadAll(false), 300000);
-    loadAll(false);
+    (async function initGate() {
+      if (authToken) {
+        const me = await (await fetch("/api/auth/me", { headers: authHeaders() })).json();
+        if (me.authenticated) {
+          await enterApp(me.user);
+          if (activeRefId) {
+            const st = await (await fetch(`/api/pay/status/${activeRefId}`, { headers: authHeaders() })).json();
+            if (st.paid) await unlockProFeatures();
+          }
+          return;
+        }
+      }
+      document.getElementById("entry-auth-gate").classList.remove("hidden");
+    })();
   </script>
 </body>
 </html>
 """
-    wa_link = f"https://wa.me/{SUPPORT_WHATSAPP}?text=Hi%20Fantasy%20Predictor%20Support%2C%20I%20need%20help%20with%20my%20FPL%20Pro%20unlock."
-    html = (
+    wa_link = f"https://wa.me/{SUPPORT_WHATSAPP}?text=Hi%20Chipped%20Support%2C%20I%20need%20help."
+    return (
         html.replace("__WA_LINK__", wa_link)
         .replace("__X_LINK__", SOCIAL_X_URL)
         .replace("__SUPPORT_EMAIL__", SUPPORT_EMAIL)
     )
-    return html
 
 
 if __name__ == "__main__":
