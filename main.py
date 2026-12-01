@@ -144,13 +144,22 @@ def sync_fpl_data(force: bool = False):
 
         team_fdr = {}
         team_opp = {}
+        team_fixture_count = defaultdict(int)
         for fx in fixtures:
             h, a = fx.get("team_h"), fx.get("team_a")
             if h in teams and a in teams:
-                team_fdr[h] = fx.get("team_h_difficulty", 3)
-                team_opp[h] = f"{teams[a]['short']} (H)"
-                team_fdr[a] = fx.get("team_a_difficulty", 3)
-                team_opp[a] = f"{teams[h]['short']} (A)"
+                team_fixture_count[h] += 1
+                team_fixture_count[a] += 1
+                if h not in team_fdr:
+                    team_fdr[h] = fx.get("team_h_difficulty", 3)
+                    team_opp[h] = f"{teams[a]['short']} (H)"
+                else:
+                    team_opp[h] += f" + {teams[a]['short']} (H)"
+                if a not in team_fdr:
+                    team_fdr[a] = fx.get("team_a_difficulty", 3)
+                    team_opp[a] = f"{teams[h]['short']} (A)"
+                else:
+                    team_opp[a] += f" + {teams[h]['short']} (A)"
 
         pos_map = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
         players = []
@@ -160,9 +169,20 @@ def sync_fpl_data(force: bool = False):
                 chance = 100 if el.get("status") == "a" else 50
             ep = float(el.get("ep_next") or 0.0)
             form = float(el.get("form") or 0.0)
+            price = round(el.get("now_cost", 50) / 10.0, 1)
             fdr = team_fdr.get(el["team"], 3)
+            fx_count = team_fixture_count.get(el["team"], 0)
             fdr_mult = {1: 1.18, 2: 1.09, 3: 1.0, 4: 0.91, 5: 0.82}.get(fdr, 1.0)
-            xpts = round(((ep * 0.65) + (form * 0.35)) * fdr_mult * (chance / 100.0), 2)
+            xpts = (
+                0.0
+                if fx_count == 0
+                else round(((ep * 0.65) + (form * 0.35)) * fdr_mult * (chance / 100.0), 2)
+            )
+            value_ratio = round(xpts / price, 2) if price > 0 else 0.0
+            t_in = int(el.get("transfers_in_event") or 0)
+            t_out = int(el.get("transfers_out_event") or 0)
+            price_delta = round((el.get("cost_change_event") or 0) / 10.0, 1)
+
             players.append(
                 {
                     "id": el["id"],
@@ -170,16 +190,22 @@ def sync_fpl_data(force: bool = False):
                     "team_id": el["team"],
                     "team": teams.get(el["team"], {}).get("short", "UNK"),
                     "pos": pos_map.get(el["element_type"], "MID"),
-                    "price": round(el.get("now_cost", 50) / 10.0, 1),
+                    "price": price,
+                    "price_delta": price_delta,
                     "form": form,
                     "ep_next": ep,
                     "xpts": xpts,
+                    "value_ratio": value_ratio,
                     "selected_by": float(el.get("selected_by_percent") or 0.0),
+                    "transfers_in": t_in,
+                    "transfers_out": t_out,
+                    "net_transfers": t_in - t_out,
                     "status": el.get("status", "a"),
                     "news": el.get("news", ""),
                     "chance": chance,
-                    "opp": team_opp.get(el["team"], "TBD"),
+                    "opp": team_opp.get(el["team"], "BLANK"),
                     "fdr": fdr,
+                    "fixture_count": fx_count,
                 }
             )
         players.sort(key=lambda x: x["xpts"], reverse=True)
@@ -361,6 +387,93 @@ def build_best_xi(players: list) -> dict:
     return {"xi": xi, "captain_id": cap_id, "vice_id": vice_id, "total_xpts": total_xpts}
 
 
+def evaluate_chip_strategy(
+    gw: int,
+    starters: list,
+    bench: list,
+    best_cap: Optional[dict],
+    squad_rating: int,
+    chips_used_raw: list,
+) -> dict:
+    """Evaluates available FPL chips (GW1-19 & GW20-38 halves) against live squad data."""
+    chip_labels = {
+        "wildcard": "Wildcard",
+        "freehit": "Free Hit",
+        "3xc": "Triple Captain",
+        "bboost": "Bench Boost",
+    }
+    half_start = 1 if gw <= 19 else 20
+    half_end = 19 if gw <= 19 else 38
+
+    used_in_half = {}
+    for item in chips_used_raw or []:
+        ev = int(item.get("event") or 0)
+        name = str(item.get("name") or "").lower()
+        if half_start <= ev <= half_end and name in chip_labels:
+            used_in_half[name] = ev
+
+    available = [label for key, label in chip_labels.items() if key not in used_in_half]
+    used_list = [f"{chip_labels[k]} (GW{v})" for k, v in used_in_half.items()]
+
+    flagged_starters = sum(1 for s in starters if s["chance"] < 75)
+    blank_starters = sum(1 for s in starters if s.get("fixture_count", 1) == 0)
+    dgw_starters = sum(1 for s in starters if s.get("fixture_count", 1) >= 2)
+    bench_xpts = round(sum(b["xpts"] for b in bench), 1)
+    bench_all_fit = len(bench) == 4 and all(b["chance"] >= 75 and b.get("fixture_count", 1) >= 1 for b in bench)
+    bench_dgw = sum(1 for b in bench if b.get("fixture_count", 1) >= 2)
+
+    recommended = "Save Chips"
+    reason = "Squad is healthy with standard single fixtures. Hold your chips for a Double/Blank Gameweek swing."
+
+    if "wildcard" not in used_in_half and (flagged_starters >= 3 or squad_rating < 72):
+        recommended = "Play Wildcard"
+        reason = (
+            f"{flagged_starters} flagged starters and {squad_rating}% squad rating — "
+            "restructure your 15-man squad cleanly without taking point hits."
+        )
+    elif "freehit" not in used_in_half and (blank_starters >= 3 or (flagged_starters >= 3 and squad_rating >= 75)):
+        recommended = "Play Free Hit"
+        reason = (
+            f"{blank_starters} blanking / {flagged_starters} flagged starters detected for GW{gw} — "
+            "field an optimal one-week XI without breaking your long-term squad."
+        )
+    elif "bboost" not in used_in_half and bench_all_fit and (bench_xpts >= 16.0 or bench_dgw >= 2):
+        recommended = "Play Bench Boost"
+        reason = (
+            f"All 4 bench players are fit and project {bench_xpts} xPts combined "
+            f"({bench_dgw} with Double Gameweeks) — ideal week to cash in bench points."
+        )
+    elif (
+        "3xc" not in used_in_half
+        and best_cap
+        and (
+            best_cap.get("fixture_count", 1) >= 2
+            or (best_cap["xpts"] >= 8.5 and best_cap["fdr"] <= 2 and "(H)" in best_cap["opp"])
+        )
+    ):
+        recommended = "Play Triple Captain"
+        reason = (
+            f"{best_cap['name']} projects {best_cap['xpts']} xPts ({best_cap['opp']}, FDR {best_cap['fdr']}) — "
+            "prime 3× captaincy upside."
+        )
+    elif gw in (18, 19) and available:
+        recommended = f"Use {', '.join(available[:2])} Before GW19"
+        reason = (
+            f"First-half chips expire at the GW19 deadline! You still have {', '.join(available)} unused."
+        )
+    elif dgw_starters >= 3 and ("bboost" not in used_in_half or "3xc" not in used_in_half):
+        recommended = "Prep Bench Boost / Triple Captain"
+        reason = f"You already have {dgw_starters} Double Gameweek starters — maximize your DGW upside."
+
+    return {
+        "recommended_chip": recommended,
+        "chip_advice": reason,
+        "available_chips": available,
+        "used_chips": used_list,
+        "bench_xpts": bench_xpts,
+    }
+
+
 @app.get("/api/dashboard")
 def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
     sync_fpl_data()
@@ -371,6 +484,34 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
     players = STATE["players"]
     best = build_best_xi(players)
     injuries = [p for p in players if p["chance"] < 100 and p["selected_by"] >= 3.0][:12]
+
+    differentials_pool = [
+        p for p in players if p["selected_by"] < 8.0 and p["chance"] >= 75 and p["xpts"] > 0
+    ]
+    differentials = (
+        differentials_pool[:8]
+        if is_pro
+        else [
+            {
+                **p,
+                "name": p["name"] if idx < 2 else "PRO GEM",
+                "team": p["team"] if idx < 2 else "•••",
+                "opp": p["opp"] if idx < 2 else "Unlock Pro",
+                "locked": idx >= 2,
+            }
+            for idx, p in enumerate(differentials_pool[:6])
+        ]
+    )
+
+    value_picks = sorted(
+        [p for p in players if p["chance"] >= 75 and p["price"] > 0],
+        key=lambda x: x["value_ratio"],
+        reverse=True,
+    )[:8]
+
+    trending_in = sorted(players, key=lambda x: x["transfers_in"], reverse=True)[:6]
+    price_movers = [p for p in players if p["price_delta"] != 0]
+    price_movers.sort(key=lambda x: abs(x["price_delta"]), reverse=True)
 
     fixtures_view = []
     for fx in STATE["fixtures"]:
@@ -389,7 +530,7 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
                 }
             )
 
-    public_top = players[:6]
+    public_top = players[:8]
     pro_xi = (
         best["xi"]
         if is_pro
@@ -423,6 +564,10 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
             "vice_id": best["vice_id"] if is_pro else None,
             "total_xpts": best["total_xpts"],
         },
+        "differentials": differentials,
+        "value_picks": value_picks,
+        "trending_in": trending_in,
+        "price_movers": price_movers[:8],
         "fixtures": fixtures_view,
         "injuries": injuries,
         "support": {
@@ -450,7 +595,7 @@ def api_my_team(
         return {
             "ok": False,
             "locked": True,
-            "error": f"Unlock Pro (KES {UNLOCK_PRICE_KES}) or enter your paid phone number to analyze your squad.",
+            "error": f"Unlock Pro (KES {UNLOCK_PRICE_KES}) or enter your paid phone number to rate your squad.",
         }
 
     try:
@@ -468,34 +613,68 @@ def api_my_team(
             return {"ok": False, "error": f"Could not load picks for FPL Team #{team_id}."}
         picks_data = picks_resp.json()
 
+        chips_used_raw = []
+        try:
+            hist_resp = requests.get(
+                f"https://fantasy.premierleague.com/api/entry/{team_id}/history/",
+                timeout=10,
+            )
+            if hist_resp.status_code == 200:
+                chips_used_raw = hist_resp.json().get("chips", [])
+        except Exception:
+            pass
+
         player_map = {p["id"]: p for p in STATE["players"]}
         squad = []
         for pk in picks_data.get("picks", []):
             pl = player_map.get(pk["element"])
             if pl:
-                squad.append({**pl, "multiplier": pk["multiplier"], "is_captain": pk["is_captain"]})
+                squad.append(
+                    {
+                        **pl,
+                        "position_slot": pk.get("position", 15),
+                        "multiplier": pk["multiplier"],
+                        "is_captain": pk["is_captain"],
+                    }
+                )
 
-        squad_sorted = sorted(squad, key=lambda x: x["xpts"], reverse=True)
-        weakest = sorted(squad, key=lambda x: x["xpts"])[0] if squad else None
+        # Preserve official starting XI (slots 1..11) and bench (slots 12..15) for accurate Bench Boost analysis
+        ordered_picks = sorted(squad, key=lambda x: x["position_slot"])
+        starters = ordered_picks[:11] if len(ordered_picks) >= 11 else sorted(squad, key=lambda x: x["xpts"], reverse=True)[:11]
+        bench = ordered_picks[11:15] if len(ordered_picks) >= 15 else []
+
+        best_cap = max(starters, key=lambda x: x["xpts"]) if starters else None
+        squad_xpts = round(
+            sum(p["xpts"] * (2 if best_cap and p["id"] == best_cap["id"] else 1) for p in starters),
+            1,
+        )
+        optimal_xpts = build_best_xi(STATE["players"])["total_xpts"] or 1.0
+        squad_rating = min(100, max(10, round((squad_xpts / optimal_xpts) * 100)))
+
+        weakest = sorted(starters, key=lambda x: x["xpts"])[0] if starters else None
+        bank = round((picks_data.get("entry_history", {}).get("bank", 0)) / 10.0, 1)
         upgrade = None
         if weakest:
             squad_ids = {s["id"] for s in squad}
+            max_budget = round(weakest["price"] + bank, 1)
             candidates = [
                 p
                 for p in STATE["players"]
                 if p["pos"] == weakest["pos"]
                 and p["id"] not in squad_ids
-                and p["price"] <= weakest["price"] + 1.0
+                and p["price"] <= max_budget
                 and p["chance"] >= 75
             ]
             if candidates:
                 upgrade = candidates[0]
 
-        bank = round((picks_data.get("entry_history", {}).get("bank", 0)) / 10.0, 1)
-        chip_advice = (
-            "Hold Wildcard/Free Hit unless you have 3+ flagged starters."
-            if sum(1 for s in squad if s["chance"] < 75) < 3
-            else "3+ squad flags detected — consider Free Hit or Wildcard before deadline."
+        chip_eval = evaluate_chip_strategy(
+            gw=gw,
+            starters=starters,
+            bench=bench,
+            best_cap=best_cap,
+            squad_rating=squad_rating,
+            chips_used_raw=chips_used_raw,
         )
 
         return {
@@ -504,11 +683,18 @@ def api_my_team(
             "team_name": entry.get("name", f"Team #{team_id}"),
             "overall_rank": entry.get("summary_overall_rank"),
             "bank": bank,
+            "squad_xpts": squad_xpts,
+            "optimal_xpts": optimal_xpts,
+            "squad_rating": squad_rating,
             "squad": squad,
-            "recommended_captain": squad_sorted[0] if squad_sorted else None,
+            "recommended_captain": best_cap,
             "transfer_out": weakest,
             "transfer_in": upgrade,
-            "chip_advice": chip_advice,
+            "recommended_chip": chip_eval["recommended_chip"],
+            "chip_advice": chip_eval["chip_advice"],
+            "available_chips": chip_eval["available_chips"],
+            "used_chips": chip_eval["used_chips"],
+            "bench_xpts": chip_eval["bench_xpts"],
         }
     except Exception as exc:
         logger.warning("My team fetch error for %s: %s", team_id, exc)
@@ -532,7 +718,6 @@ def api_stk_push(req: StkRequest, request: Request):
         return {"ok": False, "error": f"Please wait {wait_sec}s before requesting another M-Pesa prompt."}
     _PHONE_COOLDOWN[phone_254] = now
 
-    # Always bind to the active server Gameweek so users cannot spoof another GW
     gw = STATE["next_gw"]
     ref_id = f"CHIP_{gw}_{phone_254}_{int(now)}"
 
@@ -677,190 +862,328 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Chipped — FPL xPts, Best XI & Squad Advisor</title>
+<title>Chipped — FPL xPts, Optimal Squad &amp; Rate My Team</title>
+<meta name="description" content="Mathematically optimal FPL Best XI, expected points (xPts), low-ownership differentials, and Rate My Team advisor for Kenya. Unlock Pro with M-Pesa." />
 <style>
   :root {
     --fpl-purple: #37003c;
-    --fpl-purple-dark: #220026;
-    --fpl-purple-deep: #150018;
-    --fpl-card: #2b0630;
-    --fpl-card-hover: #38093f;
+    --fpl-purple-dark: #210025;
+    --fpl-purple-deep: #130016;
+    --surface: rgba(42, 6, 47, 0.88);
+    --surface-solid: #29052e;
+    --surface-elevated: #36083d;
     --fpl-mint: #00ff87;
     --fpl-mint-dim: rgba(0, 255, 135, 0.14);
     --fpl-cyan: #04f5ff;
     --fpl-amber: #ffbe0b;
+    --fpl-pink: #ff2882;
     --text: #ffffff;
-    --muted: #d4b8dc;
-    --border: rgba(255, 255, 255, 0.14);
-    --border-mint: rgba(0, 255, 135, 0.48);
+    --muted: #cfb3d8;
+    --muted-soft: #9e7fa8;
+    --border: rgba(255, 255, 255, 0.12);
+    --border-mint: rgba(0, 255, 135, 0.45);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
     background:
-      radial-gradient(960px 440px at 12% -8%, rgba(0, 255, 135, 0.18), transparent 60%),
-      radial-gradient(820px 420px at 92% -4%, rgba(4, 245, 255, 0.16), transparent 58%),
-      linear-gradient(180deg, var(--fpl-purple) 0%, var(--fpl-purple-dark) 48%, var(--fpl-purple-deep) 100%);
+      radial-gradient(900px 420px at 50% -120px, rgba(0, 255, 135, 0.18), transparent 65%),
+      radial-gradient(700px 380px at 90% 10%, rgba(4, 245, 255, 0.12), transparent 60%),
+      linear-gradient(180deg, var(--fpl-purple) 0%, var(--fpl-purple-dark) 42%, var(--fpl-purple-deep) 100%);
     color: var(--text);
     min-height: 100vh;
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
   .num { font-variant-numeric: tabular-nums; }
-  .container { max-width: 1120px; margin: 0 auto; padding: 0 18px 64px; }
+  .container { max-width: 1080px; margin: 0 auto; padding: 0 20px 80px; }
 
   .topbar {
     position: sticky; top: 0; z-index: 40;
-    backdrop-filter: blur(14px);
-    background: rgba(27, 2, 30, 0.88);
-    border-bottom: 2px solid var(--fpl-mint);
+    backdrop-filter: blur(16px);
+    background: rgba(22, 1, 25, 0.86);
+    border-bottom: 1px solid rgba(0, 255, 135, 0.32);
   }
   .topbar-inner {
-    max-width: 1120px; margin: 0 auto; padding: 12px 18px;
+    max-width: 1080px; margin: 0 auto; padding: 12px 20px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 900; font-size: 1.25rem; letter-spacing: -0.02em; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 900; font-size: 1.18rem; letter-spacing: -0.02em; }
   .brand-badge {
-    width: 34px; height: 34px; border-radius: 8px;
+    width: 32px; height: 32px; border-radius: 8px;
     background: linear-gradient(135deg, var(--fpl-mint), var(--fpl-cyan));
     color: var(--fpl-purple-deep); font-weight: 900; display: grid; place-items: center;
-    box-shadow: 0 0 18px rgba(0, 255, 135, 0.35);
   }
-  .brand span.sub {
-    font-size: 0.7rem; font-weight: 800; color: var(--fpl-purple-deep);
-    background: var(--fpl-mint); padding: 2px 8px; border-radius: 4px; text-transform: uppercase;
+  .brand-tag {
+    font-size: 0.68rem; font-weight: 800; color: var(--fpl-purple-deep);
+    background: var(--fpl-mint); padding: 2px 7px; border-radius: 4px; letter-spacing: 0.04em;
   }
-  .nav-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .nav-links { display: flex; align-items: center; gap: 6px; }
+  @media (max-width: 720px) { .nav-links { display: none; } }
+  .nav-link {
+    background: transparent; border: none; color: var(--muted); font-weight: 700; font-size: 0.86rem;
+    padding: 7px 12px; border-radius: 6px; cursor: pointer; transition: 0.15s;
+  }
+  .nav-link:hover, .nav-link.active { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+  .nav-actions { display: flex; align-items: center; gap: 8px; }
 
   .btn {
-    border: 1px solid var(--border); background: var(--fpl-card); color: var(--text);
-    padding: 9px 15px; border-radius: 6px; font-weight: 700; font-size: 0.88rem;
+    border: 1px solid var(--border); background: var(--surface-solid); color: var(--text);
+    padding: 9px 15px; border-radius: 8px; font-weight: 700; font-size: 0.86rem;
     cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 7px;
   }
-  .btn:hover { background: var(--fpl-card-hover); border-color: var(--fpl-cyan); }
+  .btn:hover { background: var(--surface-elevated); border-color: var(--fpl-cyan); }
   .btn-primary {
-    background: var(--fpl-mint);
-    color: var(--fpl-purple-deep); border: none; font-weight: 900;
-    box-shadow: 0 6px 20px rgba(0, 255, 135, 0.28);
+    background: var(--fpl-mint); color: var(--fpl-purple-deep); border: none; font-weight: 900;
+    box-shadow: 0 6px 22px rgba(0, 255, 135, 0.25);
   }
   .btn-primary:hover { background: var(--fpl-cyan); transform: translateY(-1px); }
-  .btn-ghost { background: transparent; border-color: rgba(255, 255, 255, 0.22); }
+  .btn-ghost { background: transparent; border-color: rgba(255, 255, 255, 0.2); }
 
   .hero {
-    margin-top: 22px; padding: 24px; border-radius: 12px;
-    background: linear-gradient(135deg, rgba(55, 0, 60, 0.95), rgba(29, 2, 33, 0.98));
-    border: 1px solid var(--border-mint);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
-    display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; align-items: center;
+    text-align: center;
+    padding: 38px 16px 26px;
+    max-width: 760px;
+    margin: 0 auto;
   }
-  @media (max-width: 820px) { .hero { grid-template-columns: 1fr; } }
-  .hero-kicker {
-    display: inline-flex; align-items: center; gap: 8px; font-size: 0.76rem; font-weight: 800;
-    color: var(--fpl-mint); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 8px;
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 12px; border-radius: 999px;
+    background: rgba(0, 255, 135, 0.12); border: 1px solid var(--border-mint);
+    color: var(--fpl-mint); font-size: 0.76rem; font-weight: 800; letter-spacing: 0.04em;
+    margin-bottom: 14px;
   }
-  .hero h1 { font-size: clamp(1.45rem, 2.7vw, 2.05rem); line-height: 1.16; letter-spacing: -0.02em; margin-bottom: 10px; }
-  .hero p { color: var(--muted); font-size: 0.94rem; max-width: 56ch; margin-bottom: 16px; }
-  .hero-cta-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .hero h1 {
+    font-size: clamp(1.85rem, 4vw, 2.75rem);
+    font-weight: 900;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    margin-bottom: 14px;
+  }
+  .hero p {
+    color: var(--muted);
+    font-size: 1.02rem;
+    max-width: 58ch;
+    margin: 0 auto 20px;
+  }
+  .hero-actions { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  .trust-row {
+    display: flex; justify-content: center; flex-wrap: wrap; gap: 16px;
+    font-size: 0.78rem; color: var(--muted); font-weight: 600;
+  }
+  .trust-row span { display: inline-flex; align-items: center; gap: 5px; }
+  .trust-row strong { color: var(--fpl-mint); }
 
-  .gw-box {
-    background: rgba(21, 0, 24, 0.78); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
-    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;
+  .ribbon {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
+    margin: 8px 0 26px;
   }
-  .stat-tile { background: var(--fpl-card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-  .stat-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }
-  .stat-val { font-size: 1.25rem; font-weight: 900; margin-top: 2px; color: var(--text); }
-  .stat-val.accent { color: var(--fpl-mint); }
+  @media (max-width: 760px) { .ribbon { grid-template-columns: repeat(2, 1fr); } }
+  .metric-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; text-align: left;
+  }
+  .metric-label { font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted-soft); font-weight: 800; }
+  .metric-val { font-size: 1.25rem; font-weight: 900; margin-top: 3px; color: var(--text); }
+  .metric-val.mint { color: var(--fpl-mint); }
 
-  .tabs { display: flex; gap: 8px; margin: 22px 0 16px; overflow-x: auto; padding-bottom: 4px; }
-  .tab-btn {
-    padding: 9px 16px; border-radius: 6px; border: 1px solid var(--border);
-    background: var(--fpl-card); color: var(--muted); font-weight: 800; font-size: 0.88rem; cursor: pointer;
-    white-space: nowrap;
+  .mobile-tabs {
+    display: none; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 18px;
   }
-  .tab-btn.active {
-    background: var(--fpl-mint); color: var(--fpl-purple-deep); border-color: var(--fpl-mint);
+  @media (max-width: 720px) { .mobile-tabs { display: flex; } }
+  .m-tab {
+    padding: 8px 14px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--surface-solid); color: var(--muted); font-weight: 800; font-size: 0.82rem;
+    white-space: nowrap; cursor: pointer;
   }
-  .panel { display: none; }
-  .panel.active { display: block; }
+  .m-tab.active { background: var(--fpl-mint); color: var(--fpl-purple-deep); border-color: var(--fpl-mint); }
 
-  .grid-2 { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
-  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+  .view-section { display: none; }
+  .view-section.active { display: block; }
+
+  .sec-kicker {
+    font-size: 0.72rem; font-weight: 900; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--fpl-mint); margin-bottom: 4px;
+  }
+  .sec-header {
+    display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .sec-header h2 { font-size: 1.28rem; font-weight: 900; letter-spacing: -0.02em; }
+  .sec-sub { font-size: 0.85rem; color: var(--muted); }
+
+  .optimize-grid { display: grid; grid-template-columns: 1.45fr 0.85fr; gap: 18px; margin-bottom: 30px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 28px; }
+  .three-col { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 30px; }
+  @media (max-width: 880px) { .optimize-grid, .two-col, .three-col { grid-template-columns: 1fr; } }
+
   .card {
-    background: var(--fpl-card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
   }
-  .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 10px; }
-  .card-title { font-size: 1.02rem; font-weight: 900; letter-spacing: -0.01em; }
+  .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 14px; }
+  .card-title { font-size: 1.04rem; font-weight: 900; letter-spacing: -0.01em; }
+  .card-desc { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
   .pill {
-    font-size: 0.72rem; font-weight: 800; padding: 3px 9px; border-radius: 4px;
-    background: rgba(4, 245, 255, 0.15); color: var(--fpl-cyan); text-transform: uppercase;
+    font-size: 0.69rem; font-weight: 800; padding: 3px 9px; border-radius: 999px;
+    background: rgba(4, 245, 255, 0.14); color: var(--fpl-cyan); text-transform: uppercase; white-space: nowrap;
   }
   .pill.pro { background: var(--fpl-mint-dim); color: var(--fpl-mint); border: 1px solid var(--border-mint); }
+  .pill.used { background: rgba(255, 255, 255, 0.08); color: var(--muted-soft); border: 1px solid var(--border); }
 
-  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th { text-align: left; color: var(--muted); font-size: 0.72rem; text-transform: uppercase; padding: 8px 6px; border-bottom: 1px solid var(--border); }
-  td { padding: 10px 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+  .guide-step {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; border-radius: 8px;
+    background: var(--fpl-mint-dim); border: 1px solid var(--border-mint);
+    color: var(--fpl-mint); font-weight: 900; font-size: 0.82rem; margin-bottom: 10px;
+  }
+  .guide-list {
+    list-style: none; margin-top: 10px; display: flex; flex-direction: column; gap: 7px;
+    font-size: 0.84rem; color: var(--muted);
+  }
+  .guide-list li strong { color: var(--text); }
+
+  .pitch-wrap {
+    background:
+      radial-gradient(circle at 50% 50%, rgba(0, 255, 135, 0.14), transparent 70%),
+      linear-gradient(180deg, rgba(0, 155, 82, 0.34) 0%, rgba(0, 112, 58, 0.44) 50%, rgba(0, 155, 82, 0.34) 100%);
+    border: 1.5px solid rgba(0, 255, 135, 0.42);
+    border-radius: 12px;
+    padding: 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pitch-row {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .jersey-card {
+    flex: 1 1 112px;
+    max-width: 142px;
+    background: rgba(21, 0, 24, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 10px;
+    padding: 9px 8px;
+    text-align: center;
+    position: relative;
+    transition: transform 0.15s ease;
+  }
+  .jersey-card:hover { transform: translateY(-2px); border-color: var(--fpl-mint); }
+  .jersey-card.locked { filter: blur(3.5px); user-select: none; opacity: 0.65; }
+  .j-top { font-size: 0.66rem; font-weight: 800; color: var(--fpl-cyan); text-transform: uppercase; }
+  .j-name { font-weight: 900; font-size: 0.88rem; margin: 3px 0; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .j-opp { font-size: 0.72rem; color: var(--muted); margin-bottom: 5px; }
+  .j-xpts {
+    display: inline-block; width: 100%; padding: 2px 6px; border-radius: 5px;
+    background: rgba(0, 255, 135, 0.16); color: var(--fpl-mint); font-weight: 900; font-size: 0.75rem;
+  }
+  .cap-badge {
+    position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--fpl-amber); color: #150018; font-weight: 900; font-size: 0.68rem;
+    display: grid; place-items: center; box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+  }
+
+  .cap-list { display: flex; flex-direction: column; gap: 10px; }
+  .cap-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 11px 12px; border-radius: 10px;
+    background: rgba(21, 0, 24, 0.65); border: 1px solid var(--border);
+  }
+  .cap-item.locked { filter: blur(3.5px); user-select: none; opacity: 0.65; }
+  .cap-rank {
+    width: 24px; height: 24px; border-radius: 6px; background: var(--fpl-mint-dim);
+    color: var(--fpl-mint); font-weight: 900; font-size: 0.76rem; display: grid; place-items: center;
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th { text-align: left; color: var(--muted-soft); font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.04em; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 9px 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.07); }
   tr:last-child td { border-bottom: none; }
+  tr.locked-row td { filter: blur(3.5px); user-select: none; opacity: 0.65; }
 
-  .fdr { display: inline-block; min-width: 24px; text-align: center; padding: 2px 7px; border-radius: 3px; font-weight: 900; font-size: 0.76rem; }
+  .fdr { display: inline-block; min-width: 24px; text-align: center; padding: 2px 7px; border-radius: 4px; font-weight: 900; font-size: 0.74rem; }
   .fdr-1 { background: #00ff87; color: #150018; }
   .fdr-2 { background: #01b863; color: #ffffff; }
   .fdr-3 { background: #e7e7e7; color: #1e1e1e; }
   .fdr-4 { background: #ff005a; color: #ffffff; }
   .fdr-5 { background: #80072d; color: #ffffff; }
 
-  .pitch {
-    background:
-      linear-gradient(180deg, rgba(0, 168, 89, 0.32) 0%, rgba(0, 128, 66, 0.42) 50%, rgba(0, 168, 89, 0.32) 100%),
-      repeating-linear-gradient(180deg, rgba(255,255,255,0.06) 0px, rgba(255,255,255,0.06) 40px, transparent 40px, transparent 80px);
-    border: 2px solid rgba(0, 255, 135, 0.45); border-radius: 10px; padding: 16px;
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px;
-  }
-  .p-node {
-    background: rgba(25, 2, 29, 0.94); border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 8px; padding: 10px;
-    position: relative;
-  }
-  .p-node.locked { filter: blur(3px); user-select: none; opacity: 0.65; }
-  .p-pos { font-size: 0.68rem; font-weight: 900; color: var(--fpl-mint); }
-  .p-name { font-weight: 800; font-size: 0.92rem; margin: 2px 0; color: #ffffff; }
-  .p-meta { font-size: 0.76rem; color: var(--muted); display: flex; justify-content: space-between; }
-  .cap-tag {
-    position: absolute; top: 8px; right: 8px; background: var(--fpl-amber); color: #150018;
-    font-weight: 900; font-size: 0.68rem; padding: 1px 6px; border-radius: 4px;
-  }
-
   .lock-banner {
-    margin-top: 14px; padding: 14px 16px; border-radius: 8px;
+    margin-top: 14px; padding: 14px 16px; border-radius: 10px;
     background: linear-gradient(135deg, rgba(0, 255, 135, 0.16), rgba(4, 245, 255, 0.10));
     border: 1px solid var(--border-mint);
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   }
 
+  .perks-list {
+    list-style: none; margin: 12px 0 16px; padding: 12px; border-radius: 8px;
+    background: rgba(21, 0, 24, 0.75); border: 1px solid var(--border);
+    font-size: 0.83rem; color: var(--muted);
+  }
+  .perks-list li { margin-bottom: 6px; }
+  .perks-list li:last-child { margin-bottom: 0; }
+
   .field { margin-bottom: 12px; }
   .field label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 700; }
   .input {
-    width: 100%; padding: 10px 12px; border-radius: 6px;
-    background: var(--fpl-purple-deep); border: 1px solid var(--border); color: var(--text); font-size: 0.92rem;
+    width: 100%; padding: 11px 13px; border-radius: 8px;
+    background: var(--fpl-purple-deep); border: 1px solid var(--border); color: var(--text); font-size: 16px;
   }
   .input:focus { outline: none; border-color: var(--fpl-mint); }
 
+  .chip-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(15, 0, 24, 0.82); backdrop-filter: blur(8px);
+    position: fixed; inset: 0; background: rgba(13, 0, 16, 0.84); backdrop-filter: blur(8px);
     display: none; place-items: center; padding: 16px; z-index: 60;
   }
   .modal-backdrop.open { display: grid; }
   .modal {
-    width: 100%; max-width: 420px; background: var(--fpl-purple-dark);
-    border: 1px solid var(--border-mint); border-radius: 12px; padding: 22px;
+    width: 100%; max-width: 430px; background: var(--fpl-purple-dark);
+    border: 1px solid var(--border-mint); border-radius: 14px; padding: 22px;
     box-shadow: 0 24px 60px rgba(0,0,0,0.65);
   }
   .msg { font-size: 0.84rem; margin-top: 10px; color: var(--fpl-mint); min-height: 20px; }
   .msg.err { color: #ff85a8; }
 
   footer {
-    margin-top: 38px; padding-top: 18px; border-top: 1px solid var(--border);
+    margin-top: 42px; padding-top: 20px; border-top: 1px solid var(--border);
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
     color: var(--muted); font-size: 0.82rem;
   }
   footer a { color: var(--fpl-mint); text-decoration: none; font-weight: 700; }
+
+  @media (max-width: 600px) {
+    .container { padding: 0 14px 64px; }
+    .topbar-inner { padding: 10px 14px; gap: 8px; }
+    .brand { font-size: 1.05rem; gap: 7px; }
+    .brand-tag { display: none; }
+    .btn { padding: 8px 11px; font-size: 0.8rem; }
+    .hero { padding: 26px 8px 20px; }
+    .hero h1 { font-size: 1.65rem; }
+    .card { padding: 15px; }
+    .table-wrap table { min-width: 410px; }
+    .jersey-card {
+      flex: 1 1 calc(50% - 8px);
+      max-width: calc(50% - 4px);
+      padding: 8px 6px;
+    }
+    .pitch-row:first-child .jersey-card {
+      max-width: 180px;
+    }
+  }
 </style>
 </head>
 <body>
@@ -870,10 +1193,18 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="brand">
       <div class="brand-badge">C</div>
       <span>Chipped</span>
-      <span class="sub">FPL</span>
+      <span class="brand-tag">FPL</span>
     </div>
+
+    <nav class="nav-links">
+      <button class="nav-link active" data-view="hub" onclick="switchView('hub')">Hub</button>
+      <button class="nav-link" data-view="myteam" onclick="switchView('myteam')">My Team</button>
+      <button class="nav-link" data-view="fixtures" onclick="switchView('fixtures')">Fixtures &amp; News</button>
+      <button class="nav-link" onclick="scrollToHowItWorks()">How It Works</button>
+    </nav>
+
     <div class="nav-actions" id="navActions">
-      <button class="btn btn-ghost" onclick="openRestoreModal()">Check Paid Number</button>
+      <button class="btn btn-ghost" onclick="openRestoreModal()">Paid Number</button>
       <button class="btn btn-primary" onclick="openPayModal()">Unlock Pro · KES <span id="navPrice">20</span></button>
     </div>
   </div>
@@ -881,53 +1212,72 @@ HTML_PAGE = """<!DOCTYPE html>
 
 <main class="container">
   <section class="hero">
-    <div>
-      <div class="hero-kicker">Fantasy Premier League Hub · Kenya</div>
-      <h1>Outsmart every Gameweek deadline with xPts, Best XI &amp; Squad Advisor.</h1>
-      <p>No login required. Enter your M-Pesa number to unlock full Best XI captaincy, transfer upgrades, and chip timing for KES <span id="heroPrice">20</span>—or check your paid number anytime after a refresh.</p>
-      <div class="hero-cta-row">
-        <button class="btn btn-primary" onclick="openPayModal()">Unlock Full GW Pro (KES <span id="ctaPrice">20</span>)</button>
-        <button class="btn" onclick="openRestoreModal()">Unlock with Paid Number</button>
-      </div>
+    <div class="hero-badge">KENYA FPL ANALYTICS · NO LOGIN REQUIRED</div>
+    <h1>The mathematically optimal FPL squad, every Gameweek.</h1>
+    <p>See this week’s highest-xPts XI, rate your own squad against it, and spot low-ownership differentials—unlocked instantly for KES <span id="heroPrice">20</span> via M-Pesa.</p>
+    <div class="hero-actions">
+      <button class="btn btn-primary" onclick="openPayModal()">Unlock GW Pro · KES <span id="ctaPrice">20</span></button>
+      <button class="btn" onclick="switchView('myteam')">Rate my team →</button>
+      <button class="btn btn-ghost" onclick="scrollToHowItWorks()">How Chipped works</button>
     </div>
-    <div class="gw-box">
-      <div class="stat-tile">
-        <div class="stat-label">Target Gameweek</div>
-        <div class="stat-val accent num" id="statGw">GW --</div>
-      </div>
-      <div class="stat-tile">
-        <div class="stat-label">Deadline Countdown</div>
-        <div class="stat-val num" id="statCountdown">--:--:--</div>
-      </div>
-      <div class="stat-tile">
-        <div class="stat-label">Top Projected Pick</div>
-        <div class="stat-val" id="statTopPick">Loading...</div>
-      </div>
-      <div class="stat-tile">
-        <div class="stat-label">Pro XI Projected</div>
-        <div class="stat-val accent num" id="statXiPts">-- xPts</div>
-      </div>
+    <div class="trust-row">
+      <span><strong>✓</strong> Updated from official FPL data</span>
+      <span><strong>✓</strong> Instant M-Pesa STK Push</span>
+      <span><strong>✓</strong> Restore anytime with paid number</span>
     </div>
   </section>
 
-  <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('overview', this)">Overview &amp; Best XI</button>
-    <button class="tab-btn" onclick="switchTab('myteam', this)">My FPL Team</button>
-    <button class="tab-btn" onclick="switchTab('fixtures', this)">Fixtures &amp; Injury Ticker</button>
+  <section class="ribbon">
+    <div class="metric-card">
+      <div class="metric-label">Target Gameweek</div>
+      <div class="metric-val mint num" id="statGw">GW --</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Deadline Countdown</div>
+      <div class="metric-val num" id="statCountdown">--:--:--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Top Projected Pick</div>
+      <div class="metric-val" id="statTopPick">Loading...</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Optimal XI xPts</div>
+      <div class="metric-val mint num" id="statXiPts">-- xPts</div>
+    </div>
+  </section>
+
+  <div class="mobile-tabs">
+    <button class="m-tab active" data-view="hub" onclick="switchView('hub')">Hub &amp; Best XI</button>
+    <button class="m-tab" data-view="myteam" onclick="switchView('myteam')">Rate My Team</button>
+    <button class="m-tab" data-view="fixtures" onclick="switchView('fixtures')">Fixtures &amp; News</button>
+    <button class="m-tab" onclick="scrollToHowItWorks()">How It Works</button>
   </div>
 
-  <section id="tab-overview" class="panel active">
-    <div class="grid-2">
+  <!-- HUB VIEW -->
+  <div id="view-hub" class="view-section active">
+    <div class="sec-kicker">Optimize</div>
+    <div class="sec-header">
+      <div>
+        <h2>Best possible squad &amp; captaincy</h2>
+        <div class="sec-sub">Highest-xPts 1-4-4-2 lineup built from official FPL fixtures, form, and availability.</div>
+      </div>
+      <span class="pill pro" id="proBadge">PREVIEW MODE</span>
+    </div>
+
+    <div class="optimize-grid">
       <div class="card">
-        <div class="card-head">
-          <div class="card-title">GW Optimal Best XI</div>
-          <span class="pill pro" id="proBadge">PREVIEW MODE</span>
+        <div class="card-top">
+          <div>
+            <div class="card-title">GW Optimal Best XI</div>
+            <div class="card-desc">Formation view · Max 3 players per Premier League club</div>
+          </div>
+          <span class="pill">1-4-4-2</span>
         </div>
-        <div class="pitch" id="bestXiPitch"></div>
+        <div class="pitch-wrap" id="bestXiPitch"></div>
         <div class="lock-banner" id="lockBanner">
           <div>
             <strong>Full Best XI &amp; Captaincy Locked</strong>
-            <div style="font-size:0.84rem;color:var(--muted);">Pay KES <span id="bannerPrice">20</span> with your phone number—or enter a number that already paid for this GW.</div>
+            <div style="font-size:0.82rem;color:var(--muted);">Pay KES <span id="bannerPrice">20</span> via M-Pesa—or verify a phone number that already paid for this GW.</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn" onclick="openRestoreModal()">Paid Number</button>
@@ -937,76 +1287,253 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <div class="card-title">Free xPts Leaderboard</div>
-          <span class="pill">PUBLIC PREVIEW</span>
+        <div class="card-top">
+          <div>
+            <div class="card-title">Captain this week</div>
+            <div class="card-desc">Top projected armband picks (2× points)</div>
+          </div>
+          <span class="pill pro">2× XPTS</span>
         </div>
+        <div class="cap-list" id="captainSpotlight"></div>
+      </div>
+    </div>
+
+    <div class="sec-kicker">Discover</div>
+    <div class="sec-header">
+      <div>
+        <h2>Top xPts &amp; Differentials</h2>
+        <div class="sec-sub">High expected points and under-8% owned rank climbers for the upcoming deadline.</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Top Projected by xPts</div>
+            <div class="card-desc">Highest projected scorers across all positions</div>
+          </div>
+          <span class="pill">PUBLIC</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Pos</th><th>Price</th><th>Fixture</th><th>FDR</th><th>xPts</th></tr></thead>
+            <tbody id="publicTopBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Differentials (&lt; 8% owned)</div>
+            <div class="card-desc">High-xPts, low-ownership picks to separate from your mini-league</div>
+          </div>
+          <span class="pill pro">SCOUT</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Own%</th><th>Fixture</th><th>xPts</th></tr></thead>
+            <tbody id="differentialsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec-kicker">Track</div>
+    <div class="sec-header">
+      <div>
+        <h2>Value, Transfers &amp; Price Movers</h2>
+        <div class="sec-sub">Points-per-million gems, biggest Gameweek transfers in, and price changes.</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Best Value (xPts per £1m)</div>
+            <div class="card-desc">Budget picks returning the most xPts for their price</div>
+          </div>
+          <span class="pill">VALUE</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Price</th><th>xPts</th><th>xPts/£m</th></tr></thead>
+            <tbody id="valueBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Most Transferred In (GW)</div>
+            <div class="card-desc">Biggest ownership inflows ahead of deadline</div>
+          </div>
+          <span class="pill">MARKET</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Team</th><th>Price</th><th>Transfers In</th></tr></thead>
+            <tbody id="trendingBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:32px;">
+      <div class="card-top">
+        <div>
+          <div class="card-title">Price Changes This Gameweek</div>
+          <div class="card-desc">Official FPL price rises and drops recorded so far this GW</div>
+        </div>
+        <span class="pill">PRICES</span>
+      </div>
+      <div class="table-wrap">
         <table>
-          <thead>
-            <tr><th>Player</th><th>Pos</th><th>Fixture</th><th>FDR</th><th>xPts</th></tr>
-          </thead>
-          <tbody id="publicTopBody"></tbody>
+          <thead><tr><th>Player</th><th>Team</th><th>Current Price</th><th>GW Change</th></tr></thead>
+          <tbody id="priceMoversBody"></tbody>
         </table>
       </div>
     </div>
-  </section>
 
-  <section id="tab-myteam" class="panel">
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">My FPL Squad &amp; Transfer Advisor</div>
-        <span class="pill pro">PRO FEATURE</span>
+    <!-- HOW CHIPPED WORKS SECTION -->
+    <div id="howItWorksSection">
+      <div class="sec-kicker">Getting Started</div>
+      <div class="sec-header">
+        <div>
+          <h2>How Chipped works</h2>
+          <div class="sec-sub">Built for Kenyan FPL managers—no sign-ups or passwords, instant M-Pesa unlocks, and automated Gameweek data.</div>
+        </div>
+        <span class="pill pro">KES <span id="guidePrice">20</span> / GW</span>
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;max-width:520px;margin-bottom:14px;">
+
+      <div class="three-col">
+        <div class="card">
+          <div class="guide-step">01</div>
+          <div class="card-title">What Chipped is about</div>
+          <div class="card-desc">Automated FPL projections &amp; decision support</div>
+          <ul class="guide-list">
+            <li><strong>Live FPL Sync:</strong> Pulls player form, fixture difficulty (FDR), prices, and injury flags automatically.</li>
+            <li><strong>No Login Friction:</strong> Browse public xPts, value picks, transfer trends, and fixtures right away.</li>
+            <li><strong>Kenya-First Payments:</strong> Pay in KES via M-Pesa STK push—no international card or account needed.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="guide-step">02</div>
+          <div class="card-title">Unlocking Pro (KES <span id="guideUnlockPrice">20</span> / GW)</div>
+          <div class="card-desc">Predicted XI + FPL Squad &amp; Chip Advisor</div>
+          <ul class="guide-list">
+            <li><strong>Full 1-4-4-2 Best XI:</strong> Unlocks all 11 projected starters plus Captain (C) and Vice-Captain (VC) picks.</li>
+            <li><strong>Rate My Team &amp; Chip Advisor:</strong> Enter your FPL Team ID to check squad rating, transfers, and live Wildcard, Free Hit, Bench Boost &amp; Triple Captain timing.</li>
+            <li><strong>Easy Restore:</strong> Paid already for this Gameweek? Tap <strong>Paid Number</strong> anytime to restore access.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="guide-step">03</div>
+          <div class="card-title">What else to expect from us</div>
+          <div class="card-desc">Consistent weekly updates &amp; upcoming features</div>
+          <ul class="guide-list">
+            <li><strong>Differentials &amp; Market Watch:</strong> Spot low-ownership (&lt;8%) rank climbers and GW transfer momentum.</li>
+            <li><strong>Steady Gameweek Improvements:</strong> Refinements shipped week by week ahead of Premier League deadlines.</li>
+            <li><strong>Pro Tournaments Coming Soon:</strong> Competitive weekly Gameweek leaderboards for Pro managers in Phase 2.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MY TEAM VIEW -->
+  <div id="view-myteam" class="view-section">
+    <div class="sec-kicker">Squad Rating &amp; Chips</div>
+    <div class="sec-header">
+      <div>
+        <h2>Rate My Team, Transfers &amp; Chip Advisor</h2>
+        <div class="sec-sub">Benchmark your 15-man FPL squad against the optimal Pro XI and evaluate your remaining chips.</div>
+      </div>
+      <span class="pill pro">PRO FEATURE</span>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;max-width:540px;margin-bottom:14px;">
         <input class="input" id="teamIdInput" type="number" placeholder="Enter your FPL Team ID (e.g. 123456)" style="flex:1;" />
-        <button class="btn btn-primary" onclick="analyzeMyTeam()">Analyze Squad</button>
+        <button class="btn btn-primary" onclick="analyzeMyTeam()">Rate My Squad</button>
       </div>
       <div id="myTeamResult" style="color:var(--muted);font-size:0.92rem;">
-        Enter your FPL Team ID to inspect captaincy, weakest starter, recommended transfer, and chip strategy.
+        Enter your FPL Team ID to get your Squad Rating %, recommended Captain, weakest starter upgrade, and live Wildcard / Free Hit / Bench Boost / Triple Captain strategy.
       </div>
     </div>
-  </section>
+  </div>
 
-  <section id="tab-fixtures" class="panel">
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">Gameweek Fixtures &amp; FDR</div>
-          <span class="pill">LIVE SCHEDULE</span>
-        </div>
-        <table>
-          <thead><tr><th>Home</th><th>FDR</th><th>Away</th><th>Away FDR</th></tr></thead>
-          <tbody id="fixturesBody"></tbody>
-        </table>
+  <!-- FIXTURES & NEWS VIEW -->
+  <div id="view-fixtures" class="view-section">
+    <div class="sec-kicker">Matchday Schedule</div>
+    <div class="sec-header">
+      <div>
+        <h2>Fixtures, FDR &amp; Injury Watch</h2>
+        <div class="sec-sub">Live Fixture Difficulty Ratings and flagged player availability before kickoff.</div>
       </div>
+    </div>
+
+    <div class="two-col">
       <div class="card">
-        <div class="card-head">
-          <div class="card-title">Flagged &amp; Injury Watch</div>
+        <div class="card-top">
+          <div>
+            <div class="card-title">Gameweek Fixtures &amp; FDR</div>
+            <div class="card-desc">1 = easiest fixture · 5 = toughest fixture</div>
+          </div>
+          <span class="pill">SCHEDULE</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Home</th><th>FDR</th><th>Away</th><th>Away FDR</th></tr></thead>
+            <tbody id="fixturesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Flagged &amp; Injury Watch</div>
+            <div class="card-desc">Key FPL assets with &lt;100% chance of playing</div>
+          </div>
           <span class="pill">TEAM NEWS</span>
         </div>
-        <table>
-          <thead><tr><th>Player</th><th>Team</th><th>Chance</th><th>Note</th></tr></thead>
-          <tbody id="injuriesBody"></tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Team</th><th>Chance</th><th>Note</th></tr></thead>
+            <tbody id="injuriesBody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
-  </section>
+  </div>
 
   <footer>
-    <div><strong>Chipped</strong> — Smart FPL Analytics &amp; Squad Decisions</div>
+    <div><strong>Chipped</strong> — Smart FPL Analytics &amp; Squad Decisions · Built for Kenya</div>
     <div id="footerLinks"></div>
   </footer>
 </main>
 
+<!-- PAY MODAL -->
 <div class="modal-backdrop" id="payModal">
   <div class="modal">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
       <strong style="font-size:1.1rem;">Unlock Gameweek Pro</strong>
       <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
     </div>
-    <p style="font-size:0.88rem;color:var(--muted);margin-bottom:14px;">
-      Instant access to full Best XI, Captaincy picks, and My Team transfer &amp; chip advisor for <strong>KES <span id="modalPrice">20</span></strong>.
+    <p style="font-size:0.86rem;color:var(--muted);">
+      One-time Gameweek pass for <strong>KES <span id="modalPrice">20</span></strong> via M-Pesa STK Push:
     </p>
+    <ul class="perks-list">
+      <li>✓ Full 1-4-4-2 Optimal Best XI + Captain &amp; Vice-Captain picks</li>
+      <li>✓ Rate My Team score vs. Optimal Squad + Transfer &amp; 4-Chip Advisor</li>
+      <li>✓ Full Low-Ownership (&lt;8%) Differentials list</li>
+    </ul>
     <div class="field">
       <label>Kenyan Phone Number (M-Pesa)</label>
       <input class="input" id="payPhone" placeholder="0712345678" />
@@ -1016,6 +1543,7 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- RESTORE MODAL -->
 <div class="modal-backdrop" id="restoreModal">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -1057,6 +1585,27 @@ function openRestoreModal() {
   document.getElementById("restoreMsg").textContent = "";
   document.getElementById("restoreMsg").className = "msg";
   document.getElementById("restoreModal").classList.add("open");
+}
+
+function switchView(viewName) {
+  document.querySelectorAll(".view-section").forEach(v => v.classList.remove("active"));
+  document.getElementById("view-" + viewName).classList.add("active");
+  document.querySelectorAll("[data-view]").forEach(btn => {
+    btn.classList.toggle("active", btn.getAttribute("data-view") === viewName);
+  });
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function scrollToHowItWorks() {
+  const hubVisible = document.getElementById("view-hub").classList.contains("active");
+  if (!hubVisible) {
+    switchView("hub");
+    setTimeout(() => {
+      document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" });
+    }, 80);
+    return;
+  }
+  document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" });
 }
 
 async function initiatePayment() {
@@ -1124,13 +1673,6 @@ async function restoreWithPhone() {
   setTimeout(() => { closeModals(); loadDashboard(); }, 600);
 }
 
-function switchTab(name, btn) {
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-  btn.classList.add("active");
-  document.getElementById("tab-" + name).classList.add("active");
-}
-
 function updateCountdown(iso) {
   if (!iso) return;
   const target = new Date(iso).getTime();
@@ -1152,10 +1694,25 @@ function buildDashUrl() {
   return qs ? `/api/dashboard?${qs}` : "/api/dashboard";
 }
 
+function renderJerseyCard(p, capId, viceId) {
+  const isCap = p.id === capId && !p.locked;
+  const isVice = p.id === viceId && !p.locked;
+  return `
+    <div class="jersey-card ${p.locked ? "locked" : ""}">
+      ${isCap ? `<span class="cap-badge">C</span>` : ""}
+      ${isVice ? `<span class="cap-badge" style="background:var(--fpl-cyan);">VC</span>` : ""}
+      <div class="j-top">${p.pos} · ${p.team}</div>
+      <div class="j-name">${p.name}</div>
+      <div class="j-opp">${p.opp}</div>
+      <div class="j-xpts num">${p.xpts} xPts</div>
+    </div>
+  `;
+}
+
 async function loadDashboard() {
   DASH = await fetch(buildDashUrl()).then(r => r.json());
 
-  ["navPrice", "heroPrice", "ctaPrice", "bannerPrice", "modalPrice", "payBtnPrice"].forEach(id => {
+  ["navPrice", "heroPrice", "ctaPrice", "bannerPrice", "guidePrice", "guideUnlockPrice", "modalPrice", "payBtnPrice"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.textContent = DASH.price_kes;
   });
@@ -1175,7 +1732,7 @@ async function loadDashboard() {
     `;
   } else {
     nav.innerHTML = `
-      <button class="btn btn-ghost" onclick="openRestoreModal()">Check Paid Number</button>
+      <button class="btn btn-ghost" onclick="openRestoreModal()">Paid Number</button>
       <button class="btn btn-primary" onclick="openPayModal()">Unlock Pro · KES ${DASH.price_kes}</button>
     `;
   }
@@ -1183,25 +1740,80 @@ async function loadDashboard() {
   document.getElementById("proBadge").textContent = DASH.is_pro ? "PRO UNLOCKED" : "PREVIEW MODE";
   document.getElementById("lockBanner").style.display = DASH.is_pro ? "none" : "flex";
 
-  document.getElementById("bestXiPitch").innerHTML = DASH.best_xi.xi.map(p => `
-    <div class="p-node ${p.locked ? "locked" : ""}">
-      ${p.id === DASH.best_xi.captain_id && !p.locked ? `<span class="cap-tag">C</span>` : ""}
-      ${p.id === DASH.best_xi.vice_id && !p.locked ? `<span class="cap-tag" style="background:var(--fpl-cyan);">VC</span>` : ""}
-      <div class="p-pos">${p.pos} · ${p.team}</div>
-      <div class="p-name">${p.name}</div>
-      <div class="p-meta num"><span>${p.opp}</span><strong>${p.xpts} xPts</strong></div>
+  const xi = DASH.best_xi.xi || [];
+  const rows = ["GKP", "DEF", "MID", "FWD"].map(pos => {
+    const group = xi.filter(p => p.pos === pos);
+    return `<div class="pitch-row">${group.map(p => renderJerseyCard(p, DASH.best_xi.captain_id, DASH.best_xi.vice_id)).join("")}</div>`;
+  });
+  document.getElementById("bestXiPitch").innerHTML = rows.join("");
+
+  const capCandidates = [...xi].sort((a, b) => b.xpts - a.xpts).slice(0, 3);
+  document.getElementById("captainSpotlight").innerHTML = capCandidates.map((p, i) => `
+    <div class="cap-item ${p.locked ? "locked" : ""}">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div class="cap-rank">#${i + 1}</div>
+        <div>
+          <div style="font-weight:800;font-size:0.92rem;">${p.name} <span style="color:var(--muted);font-size:0.76rem;">(${p.team})</span></div>
+          <div style="font-size:0.76rem;color:var(--muted);">${p.opp} · FDR ${p.fdr}</div>
+        </div>
+      </div>
+      <div style="text-align:right;" class="num">
+        <div style="font-weight:900;color:var(--fpl-mint);font-size:0.94rem;">${(p.xpts * 2).toFixed(1)} pts</div>
+        <div style="font-size:0.7rem;color:var(--muted);">2× Captain</div>
+      </div>
     </div>
   `).join("");
 
   document.getElementById("publicTopBody").innerHTML = DASH.public_top.map(p => `
     <tr>
-      <td><strong>${p.name}</strong> <span style="color:var(--muted);font-size:0.78rem;">${p.team}</span></td>
+      <td><strong>${p.name}</strong> <span style="color:var(--muted);font-size:0.76rem;">${p.team}</span></td>
       <td>${p.pos}</td>
+      <td class="num">£${p.price.toFixed(1)}m</td>
       <td>${p.opp}</td>
       <td><span class="fdr fdr-${p.fdr}">${p.fdr}</span></td>
       <td class="num"><strong>${p.xpts}</strong></td>
     </tr>
   `).join("");
+
+  document.getElementById("differentialsBody").innerHTML = (DASH.differentials || []).map(p => `
+    <tr class="${p.locked ? "locked-row" : ""}">
+      <td><strong>${p.name}</strong> <span style="color:var(--muted);font-size:0.76rem;">${p.team}</span></td>
+      <td class="num">${p.selected_by}%</td>
+      <td>${p.opp}</td>
+      <td class="num" style="color:var(--fpl-mint);"><strong>${p.xpts}</strong></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("valueBody").innerHTML = (DASH.value_picks || []).map(p => `
+    <tr>
+      <td><strong>${p.name}</strong> <span style="color:var(--muted);font-size:0.76rem;">${p.team}</span></td>
+      <td class="num">£${p.price.toFixed(1)}m</td>
+      <td class="num">${p.xpts}</td>
+      <td class="num" style="color:var(--fpl-cyan);"><strong>${p.value_ratio}</strong></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("trendingBody").innerHTML = (DASH.trending_in || []).map(p => `
+    <tr>
+      <td><strong>${p.name}</strong></td>
+      <td>${p.team}</td>
+      <td class="num">£${p.price.toFixed(1)}m</td>
+      <td class="num" style="color:var(--fpl-mint);">+${Number(p.transfers_in).toLocaleString()}</td>
+    </tr>
+  `).join("");
+
+  document.getElementById("priceMoversBody").innerHTML = (DASH.price_movers && DASH.price_movers.length)
+    ? DASH.price_movers.map(p => `
+        <tr>
+          <td><strong>${p.name}</strong></td>
+          <td>${p.team}</td>
+          <td class="num">£${p.price.toFixed(1)}m</td>
+          <td class="num" style="color:${p.price_delta > 0 ? "var(--fpl-mint)" : "var(--fpl-pink)"};">
+            <strong>${p.price_delta > 0 ? "+" : ""}£${p.price_delta.toFixed(1)}m</strong>
+          </td>
+        </tr>
+      `).join("")
+    : `<tr><td colspan="4" style="color:var(--muted);">No price changes recorded yet this Gameweek.</td></tr>`;
 
   document.getElementById("fixturesBody").innerHTML = DASH.fixtures.map(f => `
     <tr>
@@ -1235,7 +1847,7 @@ async function analyzeMyTeam() {
     out.textContent = "Please enter a valid numeric FPL Team ID.";
     return;
   }
-  out.textContent = "Loading your squad and calculating optimal moves...";
+  out.textContent = "Loading your squad, chip history, and rating it against the Optimal Best XI...";
   const params = new URLSearchParams();
   if (REF_ID) params.set("ref_id", REF_ID);
   if (PHONE) params.set("phone", PHONE);
@@ -1247,12 +1859,40 @@ async function analyzeMyTeam() {
     if (res.locked) openRestoreModal();
     return;
   }
+
+  const availPills = (res.available_chips || []).length
+    ? res.available_chips.map(c => `<span class="pill pro">${c}</span>`).join("")
+    : `<span class="pill used">No chips left this half</span>`;
+  const usedPills = (res.used_chips || []).map(c => `<span class="pill used">Used: ${c}</span>`).join("");
+
   out.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px;">
-      <div class="stat-tile"><div class="stat-label">Manager &amp; Team</div><div class="stat-val" style="font-size:1rem;">${res.team_name} (${res.manager})</div></div>
-      <div class="stat-tile"><div class="stat-label">Recommended Captain</div><div class="stat-val accent" style="font-size:1rem;">${res.recommended_captain ? res.recommended_captain.name + " (" + res.recommended_captain.xpts + " xPts)" : "N/A"}</div></div>
-      <div class="stat-tile"><div class="stat-label">Suggested Transfer</div><div class="stat-val" style="font-size:0.95rem;">Out: ${res.transfer_out ? res.transfer_out.name : "-"} → In: ${res.transfer_in ? res.transfer_in.name : "-"}</div></div>
-      <div class="stat-tile"><div class="stat-label">Chip Strategy</div><div style="font-size:0.86rem;margin-top:4px;color:var(--text);">${res.chip_advice}</div></div>
+      <div class="metric-card">
+        <div class="metric-label">Squad Rating vs Optimal</div>
+        <div class="metric-val mint num">${res.squad_rating}% <span style="font-size:0.8rem;color:var(--muted);">(${res.squad_xpts} / ${res.optimal_xpts} xPts)</span></div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Manager &amp; Bank</div>
+        <div class="metric-val" style="font-size:1rem;">${res.team_name} <span style="font-size:0.8rem;color:var(--muted);">(£${res.bank.toFixed(1)}m ITB)</span></div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Recommended Captain</div>
+        <div class="metric-val mint" style="font-size:1rem;">${res.recommended_captain ? res.recommended_captain.name + " (" + res.recommended_captain.xpts + " xPts)" : "N/A"}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Suggested Transfer (Within Budget)</div>
+        <div class="metric-val" style="font-size:0.95rem;">Out: ${res.transfer_out ? res.transfer_out.name : "-"} → In: ${res.transfer_in ? res.transfer_in.name : "-"}</div>
+      </div>
+    </div>
+
+    <div class="metric-card" style="margin-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div class="metric-label">Chip Strategy Call</div>
+        <span class="pill pro">${res.recommended_chip}</span>
+      </div>
+      <div style="font-size:0.9rem;margin-top:6px;color:var(--text);">${res.chip_advice}</div>
+      <div style="font-size:0.76rem;color:var(--muted-soft);margin-top:8px;">Bench Projected Output: <strong style="color:var(--text);">${res.bench_xpts} xPts</strong></div>
+      <div class="chip-pills">${availPills}${usedPills}</div>
     </div>
   `;
 }
