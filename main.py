@@ -5,14 +5,12 @@ import json
 import random
 import sqlite3
 import logging
-from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 
 import requests
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from database import (
@@ -31,10 +29,6 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("chipped")
 
 app = FastAPI(title="Chipped — FPL xPts, Best XI & Squad Advisor")
-
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # Environment configuration
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "DEMO").upper()
@@ -370,7 +364,6 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
                 }
             )
 
-    # Preview-first payload: top 6 public xPts + blurred/masked Pro XI if locked
     public_top = players[:6]
     pro_xi = best["xi"] if is_pro else [
         {
@@ -577,14 +570,13 @@ def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
     return {"paid": paid}
 
 
-# --- Original Slate/Emerald/Cyan Matchday Frontend with Chipped Symbol ---
+# --- Matchday Frontend ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Chipped — FPL xPts, Best XI & Squad Advisor</title>
-<link rel="icon" type="image/jpeg" href="/static/hero.jpg" />
 <style>
   :root {
     --bg: #070b14;
@@ -615,7 +607,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .num { font-variant-numeric: tabular-nums; }
   .container { max-width: 1120px; margin: 0 auto; padding: 0 18px 64px; }
 
-  /* Top Navigation */
   .topbar {
     position: sticky; top: 0; z-index: 40;
     backdrop-filter: blur(14px);
@@ -628,17 +619,14 @@ HTML_PAGE = """<!DOCTYPE html>
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.25rem; letter-spacing: -0.02em; }
   .brand-badge {
-    width: 36px; height: 36px; border-radius: 10px; overflow: hidden;
-    border: 1.5px solid var(--border-accent);
+    width: 34px; height: 34px; border-radius: 10px;
     background: linear-gradient(135deg, var(--emerald), var(--cyan));
-    display: grid; place-items: center;
-    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.25);
+    color: #04130d; font-weight: 900; display: grid; place-items: center;
+    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.32);
   }
-  .brand-badge img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .brand span.sub { font-size: 0.72rem; font-weight: 700; color: var(--emerald-bright); background: rgba(16,185,129,0.12); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-accent); }
   .nav-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
-  /* Buttons */
   .btn {
     border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
     padding: 9px 15px; border-radius: 10px; font-weight: 600; font-size: 0.88rem;
@@ -653,7 +641,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .btn-primary:hover { filter: brightness(1.06); transform: translateY(-1px); }
   .btn-ghost { background: transparent; }
 
-  /* Hero Preview Strip */
   .hero {
     margin-top: 22px; padding: 24px; border-radius: 18px;
     background: linear-gradient(145deg, rgba(18, 27, 46, 0.95), rgba(11, 18, 32, 0.98));
@@ -665,10 +652,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .hero-kicker {
     display: inline-flex; align-items: center; gap: 8px; font-size: 0.78rem; font-weight: 700;
     color: var(--cyan); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 8px;
-  }
-  .hero-symbol {
-    width: 24px; height: 24px; border-radius: 6px; object-fit: cover;
-    border: 1px solid var(--border-accent);
   }
   .hero h1 { font-size: clamp(1.45rem, 2.7vw, 2.05rem); line-height: 1.18; letter-spacing: -0.02em; margin-bottom: 10px; }
   .hero p { color: var(--muted); font-size: 0.94rem; max-width: 56ch; margin-bottom: 16px; }
@@ -683,7 +666,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .stat-val { font-size: 1.25rem; font-weight: 800; margin-top: 2px; color: var(--text); }
   .stat-val.accent { color: var(--emerald-bright); }
 
-  /* Tabs */
   .tabs { display: flex; gap: 8px; margin: 22px 0 16px; overflow-x: auto; padding-bottom: 4px; }
   .tab-btn {
     padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
@@ -696,7 +678,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .panel { display: none; }
   .panel.active { display: block; }
 
-  /* Cards & Tables */
   .grid-2 { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
   @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
   .card {
@@ -717,7 +698,549 @@ HTML_PAGE = """<!DOCTYPE html>
   .fdr-3 { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
   .fdr-4, .fdr-5 { background: rgba(244, 63, 94, 0.22); color: #fda4af; }
 
-  /* Pitch Grid */
   .pitch {
     background:
-      repeating-linear-gradient(180deg, rgba(16,185,129,0.09) 0px, rgba(16,185,129,
+      repeating-linear-gradient(180deg, rgba(16,185,129,0.09) 0px, rgba(16,185,129,0.09) 38px, rgba(6,78,59,0.16) 38px, rgba(6,78,59,0.16) 76px);
+    border: 1px solid var(--border-accent); border-radius: 14px; padding: 16px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px;
+  }
+  .p-node {
+    background: rgba(11, 18, 32, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 10px;
+    position: relative;
+  }
+  .p-node.locked { filter: blur(3px); user-select: none; opacity: 0.65; }
+  .p-pos { font-size: 0.68rem; font-weight: 800; color: var(--cyan); }
+  .p-name { font-weight: 800; font-size: 0.92rem; margin: 2px 0; }
+  .p-meta { font-size: 0.76rem; color: var(--muted); display: flex; justify-content: space-between; }
+  .cap-tag {
+    position: absolute; top: 8px; right: 8px; background: var(--amber); color: #1f1300;
+    font-weight: 900; font-size: 0.68rem; padding: 1px 6px; border-radius: 6px;
+  }
+
+  .lock-banner {
+    margin-top: 14px; padding: 14px 16px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(34, 211, 238, 0.08));
+    border: 1px solid var(--border-accent);
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .input {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    background: #080d18; border: 1px solid var(--border); color: var(--text); font-size: 0.92rem;
+  }
+  .input:focus { outline: none; border-color: var(--emerald); }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(3, 7, 18, 0.78); backdrop-filter: blur(8px);
+    display: none; place-items: center; padding: 16px; z-index: 60;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal {
+    width: 100%; max-width: 420px; background: var(--bg-elevated);
+    border: 1px solid var(--border); border-radius: 18px; padding: 22px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+  }
+  .modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 12px 0 16px; background: #080d18; padding: 4px; border-radius: 10px; }
+  .modal-tab { padding: 8px; border: none; border-radius: 8px; background: transparent; color: var(--muted); font-weight: 700; cursor: pointer; }
+  .modal-tab.active { background: var(--bg-card); color: var(--text); }
+  .msg { font-size: 0.84rem; margin-top: 10px; color: var(--emerald-bright); min-height: 20px; }
+  .msg.err { color: #fda4af; }
+
+  footer {
+    margin-top: 38px; padding-top: 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    color: var(--muted); font-size: 0.82rem;
+  }
+  footer a { color: var(--cyan); text-decoration: none; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-badge">C</div>
+      <span>Chipped</span>
+      <span class="sub">FPL ANALYTICS</span>
+    </div>
+    <div class="nav-actions" id="navActions">
+      <button class="btn btn-ghost" onclick="openAuthModal('login')">Log In</button>
+      <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES <span id="navPrice">20</span></button>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <section class="hero">
+    <div>
+      <div class="hero-kicker">Matchday Intelligence · Kenyan FPL Hub</div>
+      <h1>Outsmart every Gameweek deadline with xPts, Best XI &amp; Squad Advisor.</h1>
+      <p>Preview top projected scorers and fixture difficulty free. Sign in to link your FPL Team ID and unlock full Best XI captaincy, transfer upgrades, and chip timing for KES <span id="heroPrice">20</span>.</p>
+      <div class="hero-cta-row">
+        <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Full GW Pro (KES <span id="ctaPrice">20</span>)</button>
+        <button class="btn" onclick="openAuthModal('register')">Create Account (OTP)</button>
+      </div>
+    </div>
+    <div class="gw-box">
+      <div class="stat-tile">
+        <div class="stat-label">Target Gameweek</div>
+        <div class="stat-val accent num" id="statGw">GW --</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Deadline Countdown</div>
+        <div class="stat-val num" id="statCountdown">--:--:--</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Top Projected Pick</div>
+        <div class="stat-val" id="statTopPick">Loading...</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Pro XI Projected</div>
+        <div class="stat-val accent num" id="statXiPts">-- xPts</div>
+      </div>
+    </div>
+  </section>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('overview', this)">Overview &amp; Best XI</button>
+    <button class="tab-btn" onclick="switchTab('myteam', this)">My FPL Team</button>
+    <button class="tab-btn" onclick="switchTab('fixtures', this)">Fixtures &amp; Injury Ticker</button>
+  </div>
+
+  <!-- Tab 1: Overview & Best XI -->
+  <section id="tab-overview" class="panel active">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">GW Optimal Best XI</div>
+          <span class="pill pro" id="proBadge">PREVIEW MODE</span>
+        </div>
+        <div class="pitch" id="bestXiPitch"></div>
+        <div class="lock-banner" id="lockBanner">
+          <div>
+            <strong>Full Best XI &amp; Captaincy Locked</strong>
+            <div style="font-size:0.84rem;color:var(--muted);">Log in and unlock Pro for KES <span id="bannerPrice">20</span> to reveal all 11 picks and squad transfers.</div>
+          </div>
+          <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Now</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Free xPts Leaderboard</div>
+          <span class="pill">PUBLIC PREVIEW</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Player</th><th>Pos</th><th>Fixture</th><th>FDR</th><th>xPts</th></tr>
+          </thead>
+          <tbody id="publicTopBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: My Team -->
+  <section id="tab-myteam" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">My FPL Squad &amp; Transfer Advisor</div>
+        <span class="pill pro">PRO FEATURE</span>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;max-width:520px;margin-bottom:14px;">
+        <input class="input" id="teamIdInput" type="number" placeholder="Enter your FPL Team ID (e.g. 123456)" style="flex:1;" />
+        <button class="btn btn-primary" onclick="analyzeMyTeam()">Analyze Squad</button>
+      </div>
+      <div id="myTeamResult" style="color:var(--muted);font-size:0.92rem;">
+        Enter your FPL Team ID to inspect captaincy, weakest starter, recommended transfer, and chip strategy.
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Fixtures & Injuries -->
+  <section id="tab-fixtures" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Gameweek Fixtures &amp; FDR</div>
+          <span class="pill">LIVE SCHEDULE</span>
+        </div>
+        <table>
+          <thead><tr><th>Home</th><th>FDR</th><th>Away</th><th>Away FDR</th></tr></thead>
+          <tbody id="fixturesBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Flagged &amp; Injury Watch</div>
+          <span class="pill">TEAM NEWS</span>
+        </div>
+        <table>
+          <thead><tr><th>Player</th><th>Team</th><th>Chance</th><th>Note</th></tr></thead>
+          <tbody id="injuriesBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div><strong>Chipped</strong> — Smart FPL Analytics &amp; Squad Decisions</div>
+    <div id="footerLinks"></div>
+  </footer>
+</main>
+
+<!-- Auth Modal (Login / Register with OTP) -->
+<div class="modal-backdrop" id="authModal">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:1.1rem;">Chipped Account</strong>
+      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
+    </div>
+    <div class="modal-tabs">
+      <button class="modal-tab active" id="tabLoginBtn" onclick="setAuthMode('login')">Log In</button>
+      <button class="modal-tab" id="tabRegBtn" onclick="setAuthMode('register')">Register (OTP)</button>
+    </div>
+
+    <div id="loginForm">
+      <div class="field">
+        <label>Kenyan Phone Number</label>
+        <input class="input" id="loginPhone" placeholder="0712345678" />
+      </div>
+      <div class="field">
+        <label>Password</label>
+        <input class="input" id="loginPass" type="password" placeholder="••••••" />
+      </div>
+      <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitLogin()">Log In to Chipped</button>
+    </div>
+
+    <div id="registerForm" style="display:none;">
+      <div class="field">
+        <label>Kenyan Phone Number</label>
+        <div style="display:flex;gap:8px;">
+          <input class="input" id="regPhone" placeholder="0712345678" />
+          <button class="btn" type="button" onclick="sendOtp()" style="white-space:nowrap;">Send OTP</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>6-Digit OTP Code</label>
+        <input class="input num" id="regOtp" placeholder="123456" />
+      </div>
+      <div class="field">
+        <label>Create Password</label>
+        <input class="input" id="regPass" type="password" placeholder="Min 4 characters" />
+      </div>
+      <div class="field">
+        <label>FPL Team ID (Optional)</label>
+        <input class="input num" id="regTeamId" type="number" placeholder="e.g. 458912" />
+      </div>
+      <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitRegister()">Verify OTP &amp; Create Account</button>
+    </div>
+
+    <div class="msg" id="authMsg"></div>
+  </div>
+</div>
+
+<!-- Paystack Pro Unlock Modal -->
+<div class="modal-backdrop" id="payModal">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong style="font-size:1.1rem;">Unlock Gameweek Pro</strong>
+      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
+    </div>
+    <p style="font-size:0.88rem;color:var(--muted);margin-bottom:14px;">
+      Instant access to full Best XI, Captaincy picks, and My Team transfer &amp; chip advisor for <strong>KES <span id="modalPrice">20</span></strong>.
+    </p>
+    <div class="field">
+      <label>Mobile Number for Payment Prompt</label>
+      <input class="input" id="payPhone" placeholder="0712345678" />
+    </div>
+    <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="initiatePayment()">Send Payment Prompt (KES <span id="payBtnPrice">20</span>)</button>
+    <div class="msg" id="payMsg"></div>
+  </div>
+</div>
+
+<script>
+let TOKEN = localStorage.getItem("chipped_token") || "";
+let REF_ID = localStorage.getItem("chipped_ref") || "";
+let DASH = null;
+let pollTimer = null;
+
+function authHeaders() {
+  return TOKEN ? { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+}
+
+function openAuthModal(mode) {
+  setAuthMode(mode || "login");
+  document.getElementById("authMsg").textContent = "";
+  document.getElementById("authModal").classList.add("open");
+}
+
+function setAuthMode(mode) {
+  document.getElementById("loginForm").style.display = mode === "login" ? "block" : "none";
+  document.getElementById("registerForm").style.display = mode === "register" ? "block" : "none";
+  document.getElementById("tabLoginBtn").classList.toggle("active", mode === "login");
+  document.getElementById("tabRegBtn").classList.toggle("active", mode === "register");
+}
+
+function closeModals() {
+  document.getElementById("authModal").classList.remove("open");
+  document.getElementById("payModal").classList.remove("open");
+}
+
+function handleUnlockClick() {
+  if (!DASH || !DASH.user) {
+    openAuthModal("login");
+    document.getElementById("authMsg").textContent = "Sign in or register first so your Pro unlock stays linked to your account.";
+    return;
+  }
+  document.getElementById("payPhone").value = DASH.user.identifier || "";
+  document.getElementById("payMsg").textContent = "";
+  document.getElementById("payModal").classList.add("open");
+}
+
+async function sendOtp() {
+  const phone = document.getElementById("regPhone").value.trim();
+  const msg = document.getElementById("authMsg");
+  msg.className = "msg";
+  msg.textContent = "Requesting OTP...";
+  const res = await fetch("/api/auth/request-otp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone })
+  }).then(r => r.json());
+  if (!res.ok) {
+    msg.className = "msg err";
+    msg.textContent = res.error || "Could not send OTP.";
+    return;
+  }
+  msg.textContent = res.dev_otp ? `${res.message} Code: ${res.dev_otp}` : res.message;
+}
+
+async function submitRegister() {
+  const phone = document.getElementById("regPhone").value.trim();
+  const otp = document.getElementById("regOtp").value.trim();
+  const password = document.getElementById("regPass").value;
+  const tid = document.getElementById("regTeamId").value.trim();
+  const msg = document.getElementById("authMsg");
+  const res = await fetch("/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone, otp, password, fpl_team_id: tid ? Number(tid) : null })
+  }).then(r => r.json());
+  if (!res.ok) {
+    msg.className = "msg err";
+    msg.textContent = res.error || "Registration failed.";
+    return;
+  }
+  TOKEN = res.token;
+  localStorage.setItem("chipped_token", TOKEN);
+  closeModals();
+  loadDashboard();
+}
+
+async function submitLogin() {
+  const phone = document.getElementById("loginPhone").value.trim();
+  const password = document.getElementById("loginPass").value;
+  const msg = document.getElementById("authMsg");
+  const res = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone, password })
+  }).then(r => r.json());
+  if (!res.ok) {
+    msg.className = "msg err";
+    msg.textContent = res.error || "Invalid credentials.";
+    return;
+  }
+  TOKEN = res.token;
+  localStorage.setItem("chipped_token", TOKEN);
+  closeModals();
+  loadDashboard();
+}
+
+function logout() {
+  TOKEN = "";
+  localStorage.removeItem("chipped_token");
+  loadDashboard();
+}
+
+async function initiatePayment() {
+  const phone = document.getElementById("payPhone").value.trim();
+  const msg = document.getElementById("payMsg");
+  msg.className = "msg";
+  msg.textContent = "Sending payment request...";
+  const res = await fetch("/api/pay/stk-push", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ phone, gw: DASH ? DASH.gw : null })
+  }).then(r => r.json());
+
+  if (!res.ok) {
+    msg.className = "msg err";
+    msg.textContent = res.error || "Payment initiation failed.";
+    return;
+  }
+  REF_ID = res.ref_id;
+  localStorage.setItem("chipped_ref", REF_ID);
+  msg.textContent = res.message;
+
+  if (res.paid) {
+    setTimeout(() => { closeModals(); loadDashboard(); }, 700);
+    return;
+  }
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    const st = await fetch(`/api/pay/status/${REF_ID}`, { headers: authHeaders() }).then(r => r.json());
+    if (st.paid) {
+      clearInterval(pollTimer);
+      msg.textContent = "Payment confirmed! Unlocking Pro...";
+      setTimeout(() => { closeModals(); loadDashboard(); }, 700);
+    }
+  }, 3500);
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+  btn.classList.add("active");
+  document.getElementById("tab-" + name).classList.add("active");
+}
+
+function updateCountdown(iso) {
+  if (!iso) return;
+  const target = new Date(iso).getTime();
+  const tick = () => {
+    const diff = Math.max(0, target - Date.now());
+    const d = Math.floor(diff / 86400000);
+    const h = Math.floor((diff % 86400000) / 3600000);
+    const m = Math.floor((diff % 3600000) / 60000);
+    document.getElementById("statCountdown").textContent = `${d}d ${String(h).padStart(2,"0")}h ${String(m).padStart(2,"0")}m`;
+  };
+  tick();
+}
+
+async function loadDashboard() {
+  const url = REF_ID ? `/api/dashboard?ref_id=${encodeURIComponent(REF_ID)}` : "/api/dashboard";
+  DASH = await fetch(url, { headers: authHeaders() }).then(r => r.json());
+
+  ["navPrice", "heroPrice", "ctaPrice", "bannerPrice", "modalPrice", "payBtnPrice"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = DASH.price_kes;
+  });
+
+  document.getElementById("statGw").textContent = `GW ${DASH.gw}`;
+  updateCountdown(DASH.deadline_time);
+  if (DASH.public_top && DASH.public_top.length) {
+    document.getElementById("statTopPick").textContent = `${DASH.public_top[0].name} (${DASH.public_top[0].xpts})`;
+  }
+  document.getElementById("statXiPts").textContent = `${DASH.best_xi.total_xpts} xPts`;
+
+  const nav = document.getElementById("navActions");
+  if (DASH.user) {
+    nav.innerHTML = `
+      <span class="pill">${DASH.user.identifier}</span>
+      ${DASH.is_pro ? `<span class="pill pro">PRO ACTIVE</span>` : `<button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES ${DASH.price_kes}</button>`}
+      <button class="btn btn-ghost" onclick="logout()">Sign Out</button>
+    `;
+    if (DASH.user.fpl_team_id && !document.getElementById("teamIdInput").value) {
+      document.getElementById("teamIdInput").value = DASH.user.fpl_team_id;
+    }
+  } else {
+    nav.innerHTML = `
+      <button class="btn btn-ghost" onclick="openAuthModal('login')">Log In</button>
+      <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES ${DASH.price_kes}</button>
+    `;
+  }
+
+  document.getElementById("proBadge").textContent = DASH.is_pro ? "PRO UNLOCKED" : "PREVIEW MODE";
+  document.getElementById("lockBanner").style.display = DASH.is_pro ? "none" : "flex";
+
+  document.getElementById("bestXiPitch").innerHTML = DASH.best_xi.xi.map(p => `
+    <div class="p-node ${p.locked ? "locked" : ""}">
+      ${p.id === DASH.best_xi.captain_id && !p.locked ? `<span class="cap-tag">C</span>` : ""}
+      ${p.id === DASH.best_xi.vice_id && !p.locked ? `<span class="cap-tag" style="background:var(--cyan);">VC</span>` : ""}
+      <div class="p-pos">${p.pos} · ${p.team}</div>
+      <div class="p-name">${p.name}</div>
+      <div class="p-meta num"><span>${p.opp}</span><strong>${p.xpts} xPts</strong></div>
+    </div>
+  `).join("");
+
+  document.getElementById("publicTopBody").innerHTML = DASH.public_top.map(p => `
+    <tr>
+      <td><strong>${p.name}</strong> <span style="color:var(--muted);font-size:0.78rem;">${p.team}</span></td>
+      <td>${p.pos}</td>
+      <td>${p.opp}</td>
+      <td><span class="fdr fdr-${p.fdr}">${p.fdr}</span></td>
+      <td class="num"><strong>${p.xpts}</strong></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("fixturesBody").innerHTML = DASH.fixtures.map(f => `
+    <tr>
+      <td><strong>${f.home_name}</strong> (${f.home})</td>
+      <td><span class="fdr fdr-${f.home_fdr}">${f.home_fdr}</span></td>
+      <td><strong>${f.away_name}</strong> (${f.away})</td>
+      <td><span class="fdr fdr-${f.away_fdr}">${f.away_fdr}</span></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("injuriesBody").innerHTML = DASH.injuries.map(p => `
+    <tr>
+      <td><strong>${p.name}</strong></td>
+      <td>${p.team}</td>
+      <td class="num">${p.chance}%</td>
+      <td style="color:var(--muted);font-size:0.8rem;">${p.news || "Doubtful"}</td>
+    </tr>
+  `).join("");
+
+  const links = [];
+  if (DASH.support.email) links.push(`<a href="mailto:${DASH.support.email}">${DASH.support.email}</a>`);
+  if (DASH.support.whatsapp) links.push(`<a href="https://wa.me/${DASH.support.whatsapp}" target="_blank">WhatsApp Support</a>`);
+  if (DASH.support.x_url) links.push(`<a href="${DASH.support.x_url}" target="_blank">X / Updates</a>`);
+  document.getElementById("footerLinks").innerHTML = links.join(" · ");
+}
+
+async function analyzeMyTeam() {
+  const tid = document.getElementById("teamIdInput").value.trim();
+  const out = document.getElementById("myTeamResult");
+  if (!tid) {
+    out.textContent = "Please enter a valid numeric FPL Team ID.";
+    return;
+  }
+  if (TOKEN) {
+    fetch("/api/user/team", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ fpl_team_id: Number(tid) })
+    });
+  }
+  out.textContent = "Loading your squad and calculating optimal moves...";
+  const q = REF_ID ? `?ref_id=${encodeURIComponent(REF_ID)}` : "";
+  const res = await fetch(`/api/my-team/${tid}${q}`, { headers: authHeaders() }).then(r => r.json());
+  if (!res.ok) {
+    out.innerHTML = `<span style="color:#fda4af;">${res.error}</span>`;
+    if (res.locked) handleUnlockClick();
+    return;
+  }
+  out.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px;">
+      <div class="stat-tile"><div class="stat-label">Manager &amp; Team</div><div class="stat-val" style="font-size:1rem;">${res.team_name} (${res.manager})</div></div>
+      <div class="stat-tile"><div class="stat-label">Recommended Captain</div><div class="stat-val accent" style="font-size:1rem;">${res.recommended_captain ? res.recommended_captain.name + " (" + res.recommended_captain.xpts + " xPts)" : "N/A"}</div></div>
+      <div class="stat-tile"><div class="stat-label">Suggested Transfer</div><div class="stat-val" style="font-size:0.95rem;">Out: ${res.transfer_out ? res.transfer_out.name : "-"} → In: ${res.transfer_in ? res.transfer_in.name : "-"}</div></div>
+      <div class="stat-tile"><div class="stat-label">Chip Strategy</div><div style="font-size:0.86rem;margin-top:4px;color:var(--text);">${res.chip_advice}</div></div>
+    </div>
+  `;
+}
+
+loadDashboard();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return HTML_PAGE
