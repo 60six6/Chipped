@@ -364,6 +364,7 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
                 }
             )
 
+    # Preview-first payload: top 5 public xPts + blurred/masked Pro XI if locked
     public_top = players[:6]
     pro_xi = best["xi"] if is_pro else [
         {
@@ -570,7 +571,7 @@ def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
     return {"paid": paid}
 
 
-# --- Matchday Frontend ---
+# --- Upgraded Preview-First Matchday Frontend ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -607,6 +608,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .num { font-variant-numeric: tabular-nums; }
   .container { max-width: 1120px; margin: 0 auto; padding: 0 18px 64px; }
 
+  /* Top Navigation */
   .topbar {
     position: sticky; top: 0; z-index: 40;
     backdrop-filter: blur(14px);
@@ -627,6 +629,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .brand span.sub { font-size: 0.72rem; font-weight: 700; color: var(--emerald-bright); background: rgba(16,185,129,0.12); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-accent); }
   .nav-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
+  /* Buttons */
   .btn {
     border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
     padding: 9px 15px; border-radius: 10px; font-weight: 600; font-size: 0.88rem;
@@ -641,6 +644,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .btn-primary:hover { filter: brightness(1.06); transform: translateY(-1px); }
   .btn-ghost { background: transparent; }
 
+  /* Hero Preview Strip */
   .hero {
     margin-top: 22px; padding: 24px; border-radius: 18px;
     background: linear-gradient(145deg, rgba(18, 27, 46, 0.95), rgba(11, 18, 32, 0.98));
@@ -666,6 +670,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .stat-val { font-size: 1.25rem; font-weight: 800; margin-top: 2px; color: var(--text); }
   .stat-val.accent { color: var(--emerald-bright); }
 
+  /* Tabs */
   .tabs { display: flex; gap: 8px; margin: 22px 0 16px; overflow-x: auto; padding-bottom: 4px; }
   .tab-btn {
     padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
@@ -678,6 +683,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .panel { display: none; }
   .panel.active { display: block; }
 
+  /* Cards & Tables */
   .grid-2 { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
   @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
   .card {
@@ -698,6 +704,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .fdr-3 { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
   .fdr-4, .fdr-5 { background: rgba(244, 63, 94, 0.22); color: #fda4af; }
 
+  /* Pitch Grid */
   .pitch {
     background:
       repeating-linear-gradient(180deg, rgba(16,185,129,0.09) 0px, rgba(16,185,129,0.09) 38px, rgba(6,78,59,0.16) 38px, rgba(6,78,59,0.16) 76px);
@@ -724,6 +731,7 @@ HTML_PAGE = """<!DOCTYPE html>
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   }
 
+  /* Inputs & Modals */
   .field { margin-bottom: 12px; }
   .field label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
   .input {
