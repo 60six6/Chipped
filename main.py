@@ -1,26 +1,17 @@
 import os
 import re
 import time
-import json
-import random
-import sqlite3
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from typing import Optional
 
 import requests
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from database import (
-    DB_PATH,
     init_db,
-    register_user,
-    login_user,
-    get_user_by_token,
-    save_team_id,
     record_payment,
     mark_payment_paid,
     check_access,
@@ -32,13 +23,7 @@ logger = logging.getLogger("chipped")
 # Environment configuration
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "DEMO").upper()
 PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "")
-INTASEND_SECRET_KEY = os.getenv("INTASEND_SECRET_KEY", "")
 UNLOCK_PRICE_KES = int(os.getenv("UNLOCK_PRICE_KES", "20"))
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "chipped_secret_2026")
-
-AT_USERNAME = os.getenv("AT_USERNAME", "")
-AT_API_KEY = os.getenv("AT_API_KEY", "")
-AT_SENDER_ID = os.getenv("AT_SENDER_ID", "")
 
 SUPPORT_WHATSAPP = os.getenv("SUPPORT_WHATSAPP", "")
 SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "support@chipped.co.ke")
@@ -56,20 +41,8 @@ STATE = {
     "last_sync": 0,
 }
 
-
-def ensure_extra_tables():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS otp_codes (
-            phone TEXT PRIMARY KEY,
-            code TEXT NOT NULL,
-            expires_at REAL NOT NULL
-        )
-        """
-    )
-    conn.commit()
-    conn.close()
+# In-memory cache so Paystack lookups survive SQLite resets without spamming Paystack
+VERIFIED_PRO_CACHE: dict[str, float] = {}
 
 
 def normalize_ke_phone(raw: str) -> str:
@@ -91,7 +64,8 @@ def sync_fpl_data(force: bool = False):
         boot = requests.get(FPL_BOOTSTRAP_URL, timeout=15).json()
         events = boot.get("events", [])
         next_ev = next((e for e in events if e.get("is_next")), None) or next(
-            (e for e in events if e.get("is_current")), events[0] if events else {"id": 1, "deadline_time": ""}
+            (e for e in events if e.get("is_current")),
+            events[0] if events else {"id": 1, "deadline_time": ""},
         )
         STATE["next_gw"] = next_ev.get("id", 1)
         STATE["deadline_time"] = next_ev.get("deadline_time", "")
@@ -101,10 +75,6 @@ def sync_fpl_data(force: bool = False):
                 "id": t["id"],
                 "name": t["name"],
                 "short": t["short_name"],
-                "strength_att_h": t.get("strength_attack_home", 1100),
-                "strength_att_a": t.get("strength_attack_away", 1100),
-                "strength_def_h": t.get("strength_defence_home", 1100),
-                "strength_def_a": t.get("strength_defence_away", 1100),
             }
             for t in boot.get("teams", [])
         }
@@ -138,7 +108,6 @@ def sync_fpl_data(force: bool = False):
                 {
                     "id": el["id"],
                     "name": el["web_name"],
-                    "full_name": f"{el['first_name']} {el['second_name']}",
                     "team_id": el["team"],
                     "team": teams.get(el["team"], {}).get("short", "UNK"),
                     "pos": pos_map.get(el["element_type"], "MID"),
@@ -164,7 +133,6 @@ def sync_fpl_data(force: bool = False):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    ensure_extra_tables()
     sync_fpl_data(force=True)
     yield
 
@@ -172,149 +140,110 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Chipped — FPL xPts, Best XI & Squad Advisor", lifespan=lifespan)
 
 
-# --- Request Models ---
-class OtpRequest(BaseModel):
-    phone: str
-
-
-class RegisterRequest(BaseModel):
-    phone: str
-    otp: str
-    password: str
-    fpl_team_id: Optional[int] = None
-
-
-class LoginRequest(BaseModel):
-    phone: str
-    password: str
-
-
-class TeamSaveRequest(BaseModel):
-    fpl_team_id: int
-
-
 class StkRequest(BaseModel):
     phone: str
     gw: Optional[int] = None
 
 
-# --- Auth & OTP Endpoints ---
-@app.post("/api/auth/request-otp")
-def api_request_otp(req: OtpRequest):
-    phone_254 = normalize_ke_phone(req.phone)
+class RestorePhoneRequest(BaseModel):
+    phone: str
+    gw: Optional[int] = None
+
+
+def _cache_key(gw: int, phone_254: Optional[str] = None, ref_id: Optional[str] = None) -> str:
+    if phone_254:
+        return f"gw:{gw}:phone:{phone_254}"
+    return f"gw:{gw}:ref:{ref_id or ''}"
+
+
+def _is_cached(gw: int, phone_254: Optional[str] = None, ref_id: Optional[str] = None) -> bool:
+    key = _cache_key(gw, phone_254, ref_id)
+    exp = VERIFIED_PRO_CACHE.get(key, 0)
+    return time.time() < exp
+
+
+def _set_cached(gw: int, phone_254: Optional[str] = None, ref_id: Optional[str] = None):
+    key = _cache_key(gw, phone_254, ref_id)
+    VERIFIED_PRO_CACHE[key] = time.time() + (7 * 86400)
+
+
+def verify_paystack_ref(ref_id: str, gw: int) -> bool:
+    if not ref_id or not ref_id.startswith(f"CHIP_{gw}_"):
+        return False
+    if _is_cached(gw, ref_id=ref_id):
+        return True
+    if PAYMENT_PROVIDER != "PAYSTACK" or not PAYSTACK_SECRET_KEY:
+        return False
+    try:
+        resp = requests.get(
+            f"https://api.paystack.co/transaction/verify/{ref_id}",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+            timeout=10,
+        ).json()
+        data = resp.get("data") or {}
+        if resp.get("status") and data.get("status") == "success":
+            _set_cached(gw, ref_id=ref_id)
+            try:
+                mark_payment_paid(ref_id)
+            except Exception:
+                pass
+            return True
+    except Exception as exc:
+        logger.warning("Paystack verify error: %s", exc)
+    return False
+
+
+def verify_paystack_phone(phone_raw: Optional[str], gw: int) -> bool:
+    phone_254 = normalize_ke_phone(phone_raw or "")
     if not phone_254:
-        return {"ok": False, "error": "Enter a valid Kenyan mobile number (e.g. 0712345678)."}
+        return False
+    if _is_cached(gw, phone_254=phone_254):
+        return True
+    if PAYMENT_PROVIDER == "DEMO":
+        return False
+    if PAYMENT_PROVIDER != "PAYSTACK" or not PAYSTACK_SECRET_KEY:
+        return False
 
-    code = f"{random.randint(100000, 999999)}"
-    expires_at = time.time() + 300
-
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute(
-        "INSERT OR REPLACE INTO otp_codes (phone, code, expires_at) VALUES (?, ?, ?)",
-        (phone_254, code, expires_at),
-    )
-    conn.commit()
-    conn.close()
-
-    sms_sent = False
-    if AT_USERNAME and AT_API_KEY:
-        try:
-            url = (
-                "https://api.sandbox.africastalking.com/version1/messaging"
-                if AT_USERNAME == "sandbox"
-                else "https://api.africastalking.com/version1/messaging"
-            )
-            payload = {
-                "username": AT_USERNAME,
-                "to": f"+{phone_254}",
-                "message": f"Your Chipped verification code is {code}. Expires in 5 minutes.",
-            }
-            if AT_SENDER_ID:
-                payload["from"] = AT_SENDER_ID
-            resp = requests.post(
-                url,
-                data=payload,
-                headers={"apiKey": AT_API_KEY, "Accept": "application/json"},
-                timeout=12,
-            )
-            sms_sent = resp.status_code in (200, 201)
-        except Exception as exc:
-            logger.warning("Africa's Talking SMS error: %s", exc)
-
-    res = {
-        "ok": True,
-        "phone": phone_254,
-        "sms_sent": sms_sent,
-        "message": f"OTP sent to +{phone_254}" if sms_sent else "OTP generated (test mode active).",
-    }
-    if not sms_sent:
-        res["dev_otp"] = code
-    return res
+    target_email = f"{phone_254}@chipped.co.ke"
+    try:
+        resp = requests.get(
+            "https://api.paystack.co/transaction?perPage=50",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+            timeout=12,
+        ).json()
+        for tx in resp.get("data") or []:
+            if tx.get("status") != "success":
+                continue
+            ref = tx.get("reference") or ""
+            if not ref.startswith(f"CHIP_{gw}_"):
+                continue
+            cust_email = ((tx.get("customer") or {}).get("email") or "").strip().lower()
+            meta_phone = normalize_ke_phone(str((tx.get("metadata") or {}).get("phone") or ""))
+            if cust_email == target_email or meta_phone == phone_254:
+                _set_cached(gw, phone_254=phone_254, ref_id=ref)
+                try:
+                    mark_payment_paid(ref)
+                except Exception:
+                    pass
+                return True
+    except Exception as exc:
+        logger.warning("Paystack phone lookup error: %s", exc)
+    return False
 
 
-@app.post("/api/auth/register")
-def api_register(req: RegisterRequest):
-    phone_254 = normalize_ke_phone(req.phone)
-    if not phone_254:
-        return {"ok": False, "error": "Invalid Kenyan mobile number."}
-    if len(req.password or "") < 4:
-        return {"ok": False, "error": "Password must be at least 4 characters."}
-
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM otp_codes WHERE phone = ?", (phone_254,))
-    row = cur.fetchone()
-    if not row or row["code"] != (req.otp or "").strip():
-        conn.close()
-        return {"ok": False, "error": "Invalid verification code."}
-    if time.time() > row["expires_at"]:
-        conn.close()
-        return {"ok": False, "error": "Verification code expired. Request a new OTP."}
-
-    cur.execute("DELETE FROM otp_codes WHERE phone = ?", (phone_254,))
-    conn.commit()
-    conn.close()
-
-    return register_user(phone_254, req.password, req.fpl_team_id)
+def has_pro_access(gw: int, ref_id: Optional[str] = None, phone: Optional[str] = None) -> bool:
+    try:
+        if check_access(None, ref_id, gw):
+            return True
+    except Exception:
+        pass
+    if ref_id and verify_paystack_ref(ref_id, gw):
+        return True
+    if phone and verify_paystack_phone(phone, gw):
+        return True
+    return False
 
 
-@app.post("/api/auth/login")
-def api_login(req: LoginRequest):
-    phone_254 = normalize_ke_phone(req.phone) or (req.phone or "").strip().lower()
-    if not phone_254 or not req.password:
-        return {"ok": False, "error": "Enter your phone number and password."}
-    return login_user(phone_254, req.password)
-
-
-@app.get("/api/auth/me")
-def api_me(authorization: Optional[str] = Header(None)):
-    token = authorization.replace("Bearer ", "") if authorization else None
-    user = get_user_by_token(token)
-    if not user:
-        return {"authenticated": False}
-    return {
-        "authenticated": True,
-        "user": {
-            "id": user["id"],
-            "identifier": user["identifier"],
-            "fpl_team_id": user["fpl_team_id"],
-            "paid_gw": user["paid_gw"],
-        },
-    }
-
-
-@app.post("/api/user/team")
-def api_save_team(req: TeamSaveRequest, authorization: Optional[str] = Header(None)):
-    token = authorization.replace("Bearer ", "") if authorization else None
-    user = get_user_by_token(token)
-    if not user:
-        raise HTTPException(status_code=401, detail="Sign in required.")
-    save_team_id(user["id"], req.fpl_team_id)
-    return {"ok": True, "fpl_team_id": req.fpl_team_id}
-
-
-# --- FPL Data & Pro Endpoints ---
 def build_best_xi(players: list) -> dict:
     quotas = {"GKP": 1, "DEF": 4, "MID": 4, "FWD": 2}
     xi = []
@@ -339,12 +268,11 @@ def build_best_xi(players: list) -> dict:
 
 
 @app.get("/api/dashboard")
-def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = Header(None)):
+def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
     sync_fpl_data()
-    token = authorization.replace("Bearer ", "") if authorization else None
-    user = get_user_by_token(token)
     gw = STATE["next_gw"]
-    is_pro = check_access(token, ref_id, gw)
+    norm_phone = normalize_ke_phone(phone or "")
+    is_pro = has_pro_access(gw, ref_id=ref_id, phone=norm_phone)
 
     players = STATE["players"]
     best = build_best_xi(players)
@@ -368,20 +296,24 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
             )
 
     public_top = players[:6]
-    pro_xi = best["xi"] if is_pro else [
-        {
-            "id": p["id"],
-            "name": p["name"] if idx < 2 else "PRO PICK",
-            "team": p["team"] if idx < 2 else "•••",
-            "pos": p["pos"],
-            "price": p["price"],
-            "xpts": p["xpts"],
-            "opp": p["opp"] if idx < 2 else "Unlock Pro",
-            "fdr": p["fdr"],
-            "locked": idx >= 2,
-        }
-        for idx, p in enumerate(best["xi"])
-    ]
+    pro_xi = (
+        best["xi"]
+        if is_pro
+        else [
+            {
+                "id": p["id"],
+                "name": p["name"] if idx < 2 else "PRO PICK",
+                "team": p["team"] if idx < 2 else "•••",
+                "pos": p["pos"],
+                "price": p["price"],
+                "xpts": p["xpts"],
+                "opp": p["opp"] if idx < 2 else "Unlock Pro",
+                "fdr": p["fdr"],
+                "locked": idx >= 2,
+            }
+            for idx, p in enumerate(best["xi"])
+        ]
+    )
 
     return {
         "gw": gw,
@@ -389,14 +321,7 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
         "price_kes": UNLOCK_PRICE_KES,
         "payment_provider": PAYMENT_PROVIDER,
         "is_pro": is_pro,
-        "user": {
-            "id": user["id"],
-            "identifier": user["identifier"],
-            "fpl_team_id": user["fpl_team_id"],
-            "paid_gw": user["paid_gw"],
-        }
-        if user
-        else None,
+        "active_phone": norm_phone,
         "public_top": public_top,
         "best_xi": {
             "xi": pro_xi,
@@ -415,18 +340,22 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
 
 
 @app.get("/api/my-team/{team_id}")
-def api_my_team(team_id: int, ref_id: Optional[str] = None, authorization: Optional[str] = Header(None)):
+def api_my_team(team_id: int, ref_id: Optional[str] = None, phone: Optional[str] = None):
     sync_fpl_data()
-    token = authorization.replace("Bearer ", "") if authorization else None
     gw = STATE["next_gw"]
-    if not check_access(token, ref_id, gw):
-        return {"ok": False, "locked": True, "error": f"Unlock Pro (KES {UNLOCK_PRICE_KES}) to analyze your squad."}
+    if not has_pro_access(gw, ref_id=ref_id, phone=phone):
+        return {
+            "ok": False,
+            "locked": True,
+            "error": f"Unlock Pro (KES {UNLOCK_PRICE_KES}) or enter your paid phone number to analyze your squad.",
+        }
 
     try:
         entry = requests.get(f"https://fantasy.premierleague.com/api/entry/{team_id}/", timeout=12).json()
         current_ev = entry.get("current_event") or max(1, gw - 1)
         picks_data = requests.get(
-            f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_ev}/picks/", timeout=12
+            f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_ev}/picks/",
+            timeout=12,
         ).json()
         player_map = {p["id"]: p for p in STATE["players"]}
         squad = []
@@ -474,30 +403,29 @@ def api_my_team(team_id: int, ref_id: Optional[str] = None, authorization: Optio
         return {"ok": False, "error": f"Could not load FPL Team #{team_id}: {exc}"}
 
 
-# --- Paystack & Payment Endpoints ---
 @app.post("/api/pay/stk-push")
-def api_stk_push(req: StkRequest, authorization: Optional[str] = Header(None)):
-    token = authorization.replace("Bearer ", "") if authorization else None
-    user = get_user_by_token(token)
-    if not user:
-        return {"ok": False, "auth_required": True, "error": "Please log in or register first."}
-
-    phone_254 = normalize_ke_phone(req.phone or user["identifier"])
+def api_stk_push(req: StkRequest):
+    phone_254 = normalize_ke_phone(req.phone)
     if not phone_254:
         return {"ok": False, "error": "Enter a valid Kenyan M-Pesa number (07... or 2547...)."}
 
     gw = req.gw or STATE["next_gw"]
-    ref_id = f"CHIP_{gw}_{user['id']}_{int(time.time())}"
+    ref_id = f"CHIP_{gw}_{phone_254}_{int(time.time())}"
 
     if PAYMENT_PROVIDER == "DEMO":
-        record_payment(ref_id, user["id"], phone_254, gw, UNLOCK_PRICE_KES)
-        mark_payment_paid(ref_id)
+        _set_cached(gw, phone_254=phone_254, ref_id=ref_id)
+        try:
+            record_payment(ref_id, 0, phone_254, gw, UNLOCK_PRICE_KES)
+            mark_payment_paid(ref_id)
+        except Exception:
+            pass
         return {
             "ok": True,
             "mode": "DEMO",
             "ref_id": ref_id,
+            "phone": phone_254,
             "paid": True,
-            "message": f"Demo mode: Pro unlocked for GW{gw}!",
+            "message": f"Demo mode: Pro unlocked for GW{gw} using +{phone_254}!",
         }
 
     if PAYMENT_PROVIDER == "PAYSTACK":
@@ -515,6 +443,7 @@ def api_stk_push(req: StkRequest, authorization: Optional[str] = Header(None)):
                     "amount": int(UNLOCK_PRICE_KES) * 100,
                     "currency": "KES",
                     "reference": ref_id,
+                    "metadata": {"phone": phone_254, "gw": gw},
                     "mobile_money": {
                         "phone": f"+{phone_254}",
                         "provider": "mpesa",
@@ -524,11 +453,15 @@ def api_stk_push(req: StkRequest, authorization: Optional[str] = Header(None)):
             ).json()
 
             if res.get("status"):
-                record_payment(ref_id, user["id"], phone_254, gw, UNLOCK_PRICE_KES)
+                try:
+                    record_payment(ref_id, 0, phone_254, gw, UNLOCK_PRICE_KES)
+                except Exception:
+                    pass
                 return {
                     "ok": True,
                     "mode": "PAYSTACK",
                     "ref_id": ref_id,
+                    "phone": phone_254,
                     "paid": False,
                     "message": res.get("data", {}).get(
                         "display_text", f"Payment prompt sent to +{phone_254}. Enter your PIN to unlock Pro."
@@ -541,39 +474,51 @@ def api_stk_push(req: StkRequest, authorization: Optional[str] = Header(None)):
     return {"ok": False, "error": f"Unsupported PAYMENT_PROVIDER: {PAYMENT_PROVIDER}"}
 
 
+@app.post("/api/pay/restore-phone")
+def api_restore_phone(req: RestorePhoneRequest):
+    phone_254 = normalize_ke_phone(req.phone)
+    if not phone_254:
+        return {"ok": False, "paid": False, "error": "Enter a valid Kenyan phone number (07... or 2547...)."}
+    gw = req.gw or STATE["next_gw"]
+    paid = verify_paystack_phone(phone_254, gw)
+    if paid:
+        return {
+            "ok": True,
+            "paid": True,
+            "phone": phone_254,
+            "message": f"Verified paid Pro access for +{phone_254} (GW{gw}).",
+        }
+    return {
+        "ok": False,
+        "paid": False,
+        "error": f"No successful GW{gw} payment found for +{phone_254} on Paystack.",
+    }
+
+
 @app.post("/api/payments/stk-callback")
 async def payment_webhook_callback(payload: dict, ref: Optional[str] = None):
     if payload.get("event") == "charge.success":
-        ps_ref = payload.get("data", {}).get("reference")
+        ps_ref = (payload.get("data") or {}).get("reference")
         if ps_ref:
-            mark_payment_paid(ps_ref)
+            try:
+                mark_payment_paid(ps_ref)
+            except Exception:
+                pass
     if ref:
-        mark_payment_paid(ref)
+        try:
+            mark_payment_paid(ref)
+        except Exception:
+            pass
     return {"status": "ok"}
 
 
 @app.get("/api/pay/status/{ref_id}")
-def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
-    token = authorization.replace("Bearer ", "") if authorization else None
-    paid = check_access(token, ref_id, STATE["next_gw"])
-
-    if not paid and PAYMENT_PROVIDER == "PAYSTACK" and PAYSTACK_SECRET_KEY:
-        try:
-            verify = requests.get(
-                f"https://api.paystack.co/transaction/verify/{ref_id}",
-                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
-                timeout=10,
-            ).json()
-            if verify.get("status") and verify.get("data", {}).get("status") == "success":
-                mark_payment_paid(ref_id)
-                paid = True
-        except Exception:
-            pass
-
+def api_pay_status(ref_id: str, phone: Optional[str] = None):
+    gw = STATE["next_gw"]
+    paid = has_pro_access(gw, ref_id=ref_id, phone=phone)
     return {"paid": paid}
 
 
-# --- Fantasy Premier League Styled Matchday Frontend ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -590,9 +535,7 @@ HTML_PAGE = """<!DOCTYPE html>
     --fpl-mint: #00ff87;
     --fpl-mint-dim: rgba(0, 255, 135, 0.14);
     --fpl-cyan: #04f5ff;
-    --fpl-pink: #ff2882;
     --fpl-amber: #ffbe0b;
-    --fpl-rose: #ff3b6b;
     --text: #ffffff;
     --muted: #d4b8dc;
     --border: rgba(255, 255, 255, 0.14);
@@ -756,9 +699,6 @@ HTML_PAGE = """<!DOCTYPE html>
     border: 1px solid var(--border-mint); border-radius: 12px; padding: 22px;
     box-shadow: 0 24px 60px rgba(0,0,0,0.65);
   }
-  .modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 12px 0 16px; background: var(--fpl-purple-deep); padding: 4px; border-radius: 6px; }
-  .modal-tab { padding: 8px; border: none; border-radius: 4px; background: transparent; color: var(--muted); font-weight: 800; cursor: pointer; }
-  .modal-tab.active { background: var(--fpl-mint); color: var(--fpl-purple-deep); }
   .msg { font-size: 0.84rem; margin-top: 10px; color: var(--fpl-mint); min-height: 20px; }
   .msg.err { color: #ff85a8; }
 
@@ -780,8 +720,8 @@ HTML_PAGE = """<!DOCTYPE html>
       <span class="sub">FPL</span>
     </div>
     <div class="nav-actions" id="navActions">
-      <button class="btn btn-ghost" onclick="openAuthModal('login')">Log In</button>
-      <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES <span id="navPrice">20</span></button>
+      <button class="btn btn-ghost" onclick="openRestoreModal()">Check Paid Number</button>
+      <button class="btn btn-primary" onclick="openPayModal()">Unlock Pro · KES <span id="navPrice">20</span></button>
     </div>
   </div>
 </header>
@@ -791,10 +731,10 @@ HTML_PAGE = """<!DOCTYPE html>
     <div>
       <div class="hero-kicker">Fantasy Premier League Hub · Kenya</div>
       <h1>Outsmart every Gameweek deadline with xPts, Best XI &amp; Squad Advisor.</h1>
-      <p>Preview top projected scorers and fixture difficulty free. Sign in to link your FPL Team ID and unlock full Best XI captaincy, transfer upgrades, and chip timing for KES <span id="heroPrice">20</span>.</p>
+      <p>No login required. Enter your M-Pesa number to unlock full Best XI captaincy, transfer upgrades, and chip timing for KES <span id="heroPrice">20</span>—or check your paid number anytime after a refresh.</p>
       <div class="hero-cta-row">
-        <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Full GW Pro (KES <span id="ctaPrice">20</span>)</button>
-        <button class="btn" onclick="openAuthModal('register')">Create Account (OTP)</button>
+        <button class="btn btn-primary" onclick="openPayModal()">Unlock Full GW Pro (KES <span id="ctaPrice">20</span>)</button>
+        <button class="btn" onclick="openRestoreModal()">Unlock with Paid Number</button>
       </div>
     </div>
     <div class="gw-box">
@@ -834,9 +774,12 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="lock-banner" id="lockBanner">
           <div>
             <strong>Full Best XI &amp; Captaincy Locked</strong>
-            <div style="font-size:0.84rem;color:var(--muted);">Log in and unlock Pro for KES <span id="bannerPrice">20</span> to reveal all 11 picks and squad transfers.</div>
+            <div style="font-size:0.84rem;color:var(--muted);">Pay KES <span id="bannerPrice">20</span> with your phone number—or enter a number that already paid for this GW.</div>
           </div>
-          <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Now</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" onclick="openRestoreModal()">Paid Number</button>
+            <button class="btn btn-primary" onclick="openPayModal()">Unlock Now</button>
+          </div>
         </div>
       </div>
 
@@ -902,56 +845,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </footer>
 </main>
 
-<div class="modal-backdrop" id="authModal">
-  <div class="modal">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong style="font-size:1.1rem;">Chipped Account</strong>
-      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
-    </div>
-    <div class="modal-tabs">
-      <button class="modal-tab active" id="tabLoginBtn" onclick="setAuthMode('login')">Log In</button>
-      <button class="modal-tab" id="tabRegBtn" onclick="setAuthMode('register')">Register (OTP)</button>
-    </div>
-
-    <div id="loginForm">
-      <div class="field">
-        <label>Kenyan Phone Number</label>
-        <input class="input" id="loginPhone" placeholder="0712345678" />
-      </div>
-      <div class="field">
-        <label>Password</label>
-        <input class="input" id="loginPass" type="password" placeholder="••••••" />
-      </div>
-      <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitLogin()">Log In to Chipped</button>
-    </div>
-
-    <div id="registerForm" style="display:none;">
-      <div class="field">
-        <label>Kenyan Phone Number</label>
-        <div style="display:flex;gap:8px;">
-          <input class="input" id="regPhone" placeholder="0712345678" />
-          <button class="btn" type="button" onclick="sendOtp()" style="white-space:nowrap;">Send OTP</button>
-        </div>
-      </div>
-      <div class="field">
-        <label>6-Digit OTP Code</label>
-        <input class="input num" id="regOtp" placeholder="123456" />
-      </div>
-      <div class="field">
-        <label>Create Password</label>
-        <input class="input" id="regPass" type="password" placeholder="Min 4 characters" />
-      </div>
-      <div class="field">
-        <label>FPL Team ID (Optional)</label>
-        <input class="input num" id="regTeamId" type="number" placeholder="e.g. 458912" />
-      </div>
-      <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitRegister()">Verify OTP &amp; Create Account</button>
-    </div>
-
-    <div class="msg" id="authMsg"></div>
-  </div>
-</div>
-
 <div class="modal-backdrop" id="payModal">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -962,117 +855,55 @@ HTML_PAGE = """<!DOCTYPE html>
       Instant access to full Best XI, Captaincy picks, and My Team transfer &amp; chip advisor for <strong>KES <span id="modalPrice">20</span></strong>.
     </p>
     <div class="field">
-      <label>Mobile Number for Payment Prompt</label>
+      <label>Kenyan Phone Number (M-Pesa)</label>
       <input class="input" id="payPhone" placeholder="0712345678" />
     </div>
-    <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="initiatePayment()">Send Payment Prompt (KES <span id="payBtnPrice">20</span>)</button>
+    <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="initiatePayment()">Pay KES <span id="payBtnPrice">20</span> to Unlock</button>
     <div class="msg" id="payMsg"></div>
   </div>
 </div>
 
+<div class="modal-backdrop" id="restoreModal">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong style="font-size:1.1rem;">Unlock with Paid Phone Number</strong>
+      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
+    </div>
+    <p style="font-size:0.88rem;color:var(--muted);margin-bottom:14px;">
+      Already paid for this Gameweek on Paystack? Enter the phone number you paid with to restore Pro access.
+    </p>
+    <div class="field">
+      <label>Paid Phone Number</label>
+      <input class="input" id="restorePhone" placeholder="0712345678" />
+    </div>
+    <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="restoreWithPhone()">Verify &amp; Unlock Pro</button>
+    <div class="msg" id="restoreMsg"></div>
+  </div>
+</div>
+
 <script>
-let TOKEN = localStorage.getItem("chipped_token") || "";
 let REF_ID = localStorage.getItem("chipped_ref") || "";
+let PHONE = localStorage.getItem("chipped_phone") || "";
 let DASH = null;
 let pollTimer = null;
 
-function authHeaders() {
-  return TOKEN ? { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
-}
-
-function openAuthModal(mode) {
-  setAuthMode(mode || "login");
-  document.getElementById("authMsg").textContent = "";
-  document.getElementById("authModal").classList.add("open");
-}
-
-function setAuthMode(mode) {
-  document.getElementById("loginForm").style.display = mode === "login" ? "block" : "none";
-  document.getElementById("registerForm").style.display = mode === "register" ? "block" : "none";
-  document.getElementById("tabLoginBtn").classList.toggle("active", mode === "login");
-  document.getElementById("tabRegBtn").classList.toggle("active", mode === "register");
-}
-
 function closeModals() {
-  document.getElementById("authModal").classList.remove("open");
   document.getElementById("payModal").classList.remove("open");
+  document.getElementById("restoreModal").classList.remove("open");
 }
 
-function handleUnlockClick() {
-  if (!DASH || !DASH.user) {
-    openAuthModal("login");
-    document.getElementById("authMsg").textContent = "Sign in or register first so your Pro unlock stays linked to your account.";
-    return;
-  }
-  document.getElementById("payPhone").value = DASH.user.identifier || "";
+function openPayModal() {
+  document.getElementById("payPhone").value = PHONE || "";
   document.getElementById("payMsg").textContent = "";
+  document.getElementById("payMsg").className = "msg";
   document.getElementById("payModal").classList.add("open");
 }
 
-async function sendOtp() {
-  const phone = document.getElementById("regPhone").value.trim();
-  const msg = document.getElementById("authMsg");
-  msg.className = "msg";
-  msg.textContent = "Requesting OTP...";
-  const res = await fetch("/api/auth/request-otp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone })
-  }).then(r => r.json());
-  if (!res.ok) {
-    msg.className = "msg err";
-    msg.textContent = res.error || "Could not send OTP.";
-    return;
-  }
-  msg.textContent = res.dev_otp ? `${res.message} Code: ${res.dev_otp}` : res.message;
-}
-
-async function submitRegister() {
-  const phone = document.getElementById("regPhone").value.trim();
-  const otp = document.getElementById("regOtp").value.trim();
-  const password = document.getElementById("regPass").value;
-  const tid = document.getElementById("regTeamId").value.trim();
-  const msg = document.getElementById("authMsg");
-  const res = await fetch("/api/auth/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone, otp, password, fpl_team_id: tid ? Number(tid) : null })
-  }).then(r => r.json());
-  if (!res.ok) {
-    msg.className = "msg err";
-    msg.textContent = res.error || "Registration failed.";
-    return;
-  }
-  TOKEN = res.token;
-  localStorage.setItem("chipped_token", TOKEN);
-  closeModals();
-  loadDashboard();
-}
-
-async function submitLogin() {
-  const phone = document.getElementById("loginPhone").value.trim();
-  const password = document.getElementById("loginPass").value;
-  const msg = document.getElementById("authMsg");
-  const res = await fetch("/api/auth/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone, password })
-  }).then(r => r.json());
-  if (!res.ok) {
-    msg.className = "msg err";
-    msg.textContent = res.error || "Invalid credentials.";
-    return;
-  }
-  TOKEN = res.token;
-  localStorage.setItem("chipped_token", TOKEN);
-  closeModals();
-  loadDashboard();
-}
-
-function logout() {
-  TOKEN = "";
-  localStorage.removeItem("chipped_token");
-  loadDashboard();
+function openRestoreModal() {
+  document.getElementById("restorePhone").value = PHONE || "";
+  document.getElementById("restoreMsg").textContent = "";
+  document.getElementById("restoreMsg").className = "msg";
+  document.getElementById("restoreModal").classList.add("open");
 }
 
 async function initiatePayment() {
@@ -1080,9 +911,10 @@ async function initiatePayment() {
   const msg = document.getElementById("payMsg");
   msg.className = "msg";
   msg.textContent = "Sending payment request...";
+
   const res = await fetch("/api/pay/stk-push", {
     method: "POST",
-    headers: authHeaders(),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ phone, gw: DASH ? DASH.gw : null })
   }).then(r => r.json());
 
@@ -1091,23 +923,52 @@ async function initiatePayment() {
     msg.textContent = res.error || "Payment initiation failed.";
     return;
   }
+
   REF_ID = res.ref_id;
+  PHONE = res.phone || phone;
   localStorage.setItem("chipped_ref", REF_ID);
+  localStorage.setItem("chipped_phone", PHONE);
   msg.textContent = res.message;
 
   if (res.paid) {
-    setTimeout(() => { closeModals(); loadDashboard(); }, 700);
+    setTimeout(() => { closeModals(); loadDashboard(); }, 600);
     return;
   }
+
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
-    const st = await fetch(`/api/pay/status/${REF_ID}`, { headers: authHeaders() }).then(r => r.json());
+    const q = PHONE ? `?phone=${encodeURIComponent(PHONE)}` : "";
+    const st = await fetch(`/api/pay/status/${encodeURIComponent(REF_ID)}${q}`).then(r => r.json());
     if (st.paid) {
       clearInterval(pollTimer);
       msg.textContent = "Payment confirmed! Unlocking Pro...";
-      setTimeout(() => { closeModals(); loadDashboard(); }, 700);
+      setTimeout(() => { closeModals(); loadDashboard(); }, 600);
     }
   }, 3500);
+}
+
+async function restoreWithPhone() {
+  const phone = document.getElementById("restorePhone").value.trim();
+  const msg = document.getElementById("restoreMsg");
+  msg.className = "msg";
+  msg.textContent = "Checking Paystack for this Gameweek...";
+
+  const res = await fetch("/api/pay/restore-phone", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone, gw: DASH ? DASH.gw : null })
+  }).then(r => r.json());
+
+  if (!res.ok || !res.paid) {
+    msg.className = "msg err";
+    msg.textContent = res.error || "Could not verify payment for that phone number.";
+    return;
+  }
+
+  PHONE = res.phone || phone;
+  localStorage.setItem("chipped_phone", PHONE);
+  msg.textContent = res.message;
+  setTimeout(() => { closeModals(); loadDashboard(); }, 600);
 }
 
 function switchTab(name, btn) {
@@ -1130,9 +991,16 @@ function updateCountdown(iso) {
   tick();
 }
 
+function buildDashUrl() {
+  const params = new URLSearchParams();
+  if (REF_ID) params.set("ref_id", REF_ID);
+  if (PHONE) params.set("phone", PHONE);
+  const qs = params.toString();
+  return qs ? `/api/dashboard?${qs}` : "/api/dashboard";
+}
+
 async function loadDashboard() {
-  const url = REF_ID ? `/api/dashboard?ref_id=${encodeURIComponent(REF_ID)}` : "/api/dashboard";
-  DASH = await fetch(url, { headers: authHeaders() }).then(r => r.json());
+  DASH = await fetch(buildDashUrl()).then(r => r.json());
 
   ["navPrice", "heroPrice", "ctaPrice", "bannerPrice", "modalPrice", "payBtnPrice"].forEach(id => {
     const el = document.getElementById(id);
@@ -1147,19 +1015,15 @@ async function loadDashboard() {
   document.getElementById("statXiPts").textContent = `${DASH.best_xi.total_xpts} xPts`;
 
   const nav = document.getElementById("navActions");
-  if (DASH.user) {
+  if (DASH.is_pro) {
     nav.innerHTML = `
-      <span class="pill">${DASH.user.identifier}</span>
-      ${DASH.is_pro ? `<span class="pill pro">PRO ACTIVE</span>` : `<button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES ${DASH.price_kes}</button>`}
-      <button class="btn btn-ghost" onclick="logout()">Sign Out</button>
+      ${PHONE ? `<span class="pill">+${PHONE}</span>` : ""}
+      <span class="pill pro">PRO ACTIVE</span>
     `;
-    if (DASH.user.fpl_team_id && !document.getElementById("teamIdInput").value) {
-      document.getElementById("teamIdInput").value = DASH.user.fpl_team_id;
-    }
   } else {
     nav.innerHTML = `
-      <button class="btn btn-ghost" onclick="openAuthModal('login')">Log In</button>
-      <button class="btn btn-primary" onclick="handleUnlockClick()">Unlock Pro · KES ${DASH.price_kes}</button>
+      <button class="btn btn-ghost" onclick="openRestoreModal()">Check Paid Number</button>
+      <button class="btn btn-primary" onclick="openPayModal()">Unlock Pro · KES ${DASH.price_kes}</button>
     `;
   }
 
@@ -1218,19 +1082,16 @@ async function analyzeMyTeam() {
     out.textContent = "Please enter a valid numeric FPL Team ID.";
     return;
   }
-  if (TOKEN) {
-    fetch("/api/user/team", {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify({ fpl_team_id: Number(tid) })
-    });
-  }
   out.textContent = "Loading your squad and calculating optimal moves...";
-  const q = REF_ID ? `?ref_id=${encodeURIComponent(REF_ID)}` : "";
-  const res = await fetch(`/api/my-team/${tid}${q}`, { headers: authHeaders() }).then(r => r.json());
+  const params = new URLSearchParams();
+  if (REF_ID) params.set("ref_id", REF_ID);
+  if (PHONE) params.set("phone", PHONE);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+
+  const res = await fetch(`/api/my-team/${tid}${qs}`).then(r => r.json());
   if (!res.ok) {
     out.innerHTML = `<span style="color:#ff85a8;">${res.error}</span>`;
-    if (res.locked) handleUnlockClick();
+    if (res.locked) openRestoreModal();
     return;
   }
   out.innerHTML = `
