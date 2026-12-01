@@ -1,20 +1,24 @@
+import hashlib
+import hmac
+import json
+import logging
 import os
 import re
 import time
-import logging
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Path, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from database import (
-    init_db,
-    record_payment,
-    mark_payment_paid,
     check_access,
+    init_db,
+    mark_payment_paid,
+    record_payment,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -22,7 +26,7 @@ logger = logging.getLogger("chipped")
 
 # Environment configuration
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "DEMO").upper()
-PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "")
+PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
 UNLOCK_PRICE_KES = int(os.getenv("UNLOCK_PRICE_KES", "20"))
 
 SUPPORT_WHATSAPP = os.getenv("SUPPORT_WHATSAPP", "")
@@ -41,19 +45,74 @@ STATE = {
     "last_sync": 0,
 }
 
-# In-memory cache so Paystack lookups survive SQLite resets without spamming Paystack
+# In-memory cache & rate limiters
 VERIFIED_PRO_CACHE: dict[str, float] = {}
+_RATE_HITS: dict[str, list[float]] = defaultdict(list)
+_PHONE_COOLDOWN: dict[str, float] = {}
+
+REF_PATTERN = re.compile(r"^CHIP_(\d+)_(254[17]\d{8})_\d+$")
 
 
 def normalize_ke_phone(raw: str) -> str:
     digits = re.sub(r"\D+", "", raw or "")
+    normalized = ""
     if digits.startswith("0") and len(digits) == 10:
-        return "254" + digits[1:]
-    if digits.startswith("254") and len(digits) == 12:
-        return digits
-    if len(digits) == 9 and digits[0] in ("7", "1"):
-        return "254" + digits
+        normalized = "254" + digits[1:]
+    elif digits.startswith("254") and len(digits) == 12:
+        normalized = digits
+    elif len(digits) == 9 and digits[0] in ("7", "1"):
+        normalized = "254" + digits
+
+    if re.match(r"^254[17]\d{8}$", normalized):
+        return normalized
     return ""
+
+
+def _get_client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _allow_rate(bucket: str, limit: int, window_sec: int) -> bool:
+    now = time.time()
+    recent = [t for t in _RATE_HITS[bucket] if now - t < window_sec]
+    if len(recent) >= limit:
+        _RATE_HITS[bucket] = recent
+        return False
+    recent.append(now)
+    _RATE_HITS[bucket] = recent
+    return True
+
+
+def _parse_ref(ref_id: str) -> Optional[tuple[int, str]]:
+    match = REF_PATTERN.match((ref_id or "").strip())
+    if not match:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def _is_valid_paystack_tx(tx: dict, gw: int, expected_phone_254: Optional[str] = None) -> bool:
+    if not isinstance(tx, dict) or tx.get("status") != "success":
+        return False
+    if (tx.get("currency") or "").upper() != "KES":
+        return False
+    expected_kobo = int(UNLOCK_PRICE_KES) * 100
+    if int(tx.get("amount") or 0) < expected_kobo:
+        return False
+
+    parsed = _parse_ref(str(tx.get("reference") or ""))
+    if not parsed:
+        return False
+    tx_gw, tx_phone = parsed
+    if tx_gw != gw:
+        return False
+    if expected_phone_254 and tx_phone != expected_phone_254:
+        return False
+    return True
 
 
 def sync_fpl_data(force: bool = False):
@@ -140,13 +199,23 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Chipped — FPL xPts, Best XI & Squad Advisor", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return response
+
+
 class StkRequest(BaseModel):
-    phone: str
+    phone: str = Field(..., min_length=9, max_length=16)
     gw: Optional[int] = None
 
 
 class RestorePhoneRequest(BaseModel):
-    phone: str
+    phone: str = Field(..., min_length=9, max_length=16)
     gw: Optional[int] = None
 
 
@@ -163,13 +232,24 @@ def _is_cached(gw: int, phone_254: Optional[str] = None, ref_id: Optional[str] =
 
 
 def _set_cached(gw: int, phone_254: Optional[str] = None, ref_id: Optional[str] = None):
-    key = _cache_key(gw, phone_254, ref_id)
-    VERIFIED_PRO_CACHE[key] = time.time() + (7 * 86400)
+    if phone_254:
+        VERIFIED_PRO_CACHE[_cache_key(gw, phone_254=phone_254)] = time.time() + (7 * 86400)
+    if ref_id:
+        VERIFIED_PRO_CACHE[_cache_key(gw, ref_id=ref_id)] = time.time() + (7 * 86400)
 
 
-def verify_paystack_ref(ref_id: str, gw: int) -> bool:
-    if not ref_id or not ref_id.startswith(f"CHIP_{gw}_"):
+def verify_paystack_ref(ref_id: str, gw: int, expected_phone: Optional[str] = None) -> bool:
+    parsed = _parse_ref(ref_id or "")
+    if not parsed:
         return False
+    ref_gw, ref_phone = parsed
+    if ref_gw != gw:
+        return False
+
+    norm_expected = normalize_ke_phone(expected_phone or "") if expected_phone else ""
+    if norm_expected and ref_phone != norm_expected:
+        return False
+
     if _is_cached(gw, ref_id=ref_id):
         return True
     if PAYMENT_PROVIDER != "PAYSTACK" or not PAYSTACK_SECRET_KEY:
@@ -181,8 +261,8 @@ def verify_paystack_ref(ref_id: str, gw: int) -> bool:
             timeout=10,
         ).json()
         data = resp.get("data") or {}
-        if resp.get("status") and data.get("status") == "success":
-            _set_cached(gw, ref_id=ref_id)
+        if resp.get("status") and _is_valid_paystack_tx(data, gw=gw, expected_phone_254=norm_expected or None):
+            _set_cached(gw, phone_254=ref_phone, ref_id=ref_id)
             try:
                 mark_payment_paid(ref_id)
             except Exception:
@@ -207,19 +287,19 @@ def verify_paystack_phone(phone_raw: Optional[str], gw: int) -> bool:
     target_email = f"{phone_254}@chipped.co.ke"
     try:
         resp = requests.get(
-            "https://api.paystack.co/transaction?perPage=50",
+            "https://api.paystack.co/transaction?status=success&perPage=100",
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
             timeout=12,
         ).json()
         for tx in resp.get("data") or []:
-            if tx.get("status") != "success":
-                continue
-            ref = tx.get("reference") or ""
-            if not ref.startswith(f"CHIP_{gw}_"):
+            if not _is_valid_paystack_tx(tx, gw=gw, expected_phone_254=phone_254):
                 continue
             cust_email = ((tx.get("customer") or {}).get("email") or "").strip().lower()
             meta_phone = normalize_ke_phone(str((tx.get("metadata") or {}).get("phone") or ""))
-            if cust_email == target_email or meta_phone == phone_254:
+            parsed = _parse_ref(str(tx.get("reference") or ""))
+            ref_phone = parsed[1] if parsed else ""
+            if ref_phone == phone_254 or cust_email == target_email or meta_phone == phone_254:
+                ref = str(tx.get("reference"))
                 _set_cached(gw, phone_254=phone_254, ref_id=ref)
                 try:
                     mark_payment_paid(ref)
@@ -232,15 +312,29 @@ def verify_paystack_phone(phone_raw: Optional[str], gw: int) -> bool:
 
 
 def has_pro_access(gw: int, ref_id: Optional[str] = None, phone: Optional[str] = None) -> bool:
-    try:
-        if check_access(None, ref_id, gw):
+    norm_phone = normalize_ke_phone(phone or "") if phone else ""
+    clean_ref = (ref_id or "").strip()
+
+    if clean_ref:
+        parsed = _parse_ref(clean_ref)
+        if not parsed or parsed[0] != gw:
+            clean_ref = ""
+        elif norm_phone and parsed[1] != norm_phone:
+            clean_ref = ""
+
+    if clean_ref:
+        if verify_paystack_ref(clean_ref, gw, expected_phone=norm_phone or None):
             return True
-    except Exception:
-        pass
-    if ref_id and verify_paystack_ref(ref_id, gw):
+        if PAYMENT_PROVIDER == "DEMO":
+            try:
+                if check_access(None, clean_ref, gw):
+                    return True
+            except Exception:
+                pass
+
+    if norm_phone and verify_paystack_phone(norm_phone, gw):
         return True
-    if phone and verify_paystack_phone(phone, gw):
-        return True
+
     return False
 
 
@@ -325,8 +419,8 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
         "public_top": public_top,
         "best_xi": {
             "xi": pro_xi,
-            "captain_id": best["captain_id"],
-            "vice_id": best["vice_id"],
+            "captain_id": best["captain_id"] if is_pro else None,
+            "vice_id": best["vice_id"] if is_pro else None,
             "total_xpts": best["total_xpts"],
         },
         "fixtures": fixtures_view,
@@ -340,7 +434,16 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
 
 
 @app.get("/api/my-team/{team_id}")
-def api_my_team(team_id: int, ref_id: Optional[str] = None, phone: Optional[str] = None):
+def api_my_team(
+    request: Request,
+    team_id: int = Path(..., ge=1, le=25_000_000),
+    ref_id: Optional[str] = None,
+    phone: Optional[str] = None,
+):
+    client_ip = _get_client_ip(request)
+    if not _allow_rate(f"myteam:ip:{client_ip}", limit=25, window_sec=300):
+        return {"ok": False, "error": "Too many requests. Please wait a few minutes."}
+
     sync_fpl_data()
     gw = STATE["next_gw"]
     if not has_pro_access(gw, ref_id=ref_id, phone=phone):
@@ -351,12 +454,20 @@ def api_my_team(team_id: int, ref_id: Optional[str] = None, phone: Optional[str]
         }
 
     try:
-        entry = requests.get(f"https://fantasy.premierleague.com/api/entry/{team_id}/", timeout=12).json()
+        entry_resp = requests.get(f"https://fantasy.premierleague.com/api/entry/{team_id}/", timeout=12)
+        if entry_resp.status_code != 200:
+            return {"ok": False, "error": f"FPL Team #{team_id} was not found."}
+        entry = entry_resp.json()
+
         current_ev = entry.get("current_event") or max(1, gw - 1)
-        picks_data = requests.get(
+        picks_resp = requests.get(
             f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_ev}/picks/",
             timeout=12,
-        ).json()
+        )
+        if picks_resp.status_code != 200:
+            return {"ok": False, "error": f"Could not load picks for FPL Team #{team_id}."}
+        picks_data = picks_resp.json()
+
         player_map = {p["id"]: p for p in STATE["players"]}
         squad = []
         for pk in picks_data.get("picks", []):
@@ -400,17 +511,30 @@ def api_my_team(team_id: int, ref_id: Optional[str] = None, phone: Optional[str]
             "chip_advice": chip_advice,
         }
     except Exception as exc:
-        return {"ok": False, "error": f"Could not load FPL Team #{team_id}: {exc}"}
+        logger.warning("My team fetch error for %s: %s", team_id, exc)
+        return {"ok": False, "error": f"Could not load FPL Team #{team_id}. Please try again shortly."}
 
 
 @app.post("/api/pay/stk-push")
-def api_stk_push(req: StkRequest):
+def api_stk_push(req: StkRequest, request: Request):
     phone_254 = normalize_ke_phone(req.phone)
     if not phone_254:
         return {"ok": False, "error": "Enter a valid Kenyan M-Pesa number (07... or 2547...)."}
 
-    gw = req.gw or STATE["next_gw"]
-    ref_id = f"CHIP_{gw}_{phone_254}_{int(time.time())}"
+    client_ip = _get_client_ip(request)
+    if not _allow_rate(f"stk:ip:{client_ip}", limit=4, window_sec=600):
+        return {"ok": False, "error": "Too many payment requests. Please wait a few minutes."}
+
+    now = time.time()
+    last_sent = _PHONE_COOLDOWN.get(phone_254, 0.0)
+    if now - last_sent < 45:
+        wait_sec = int(45 - (now - last_sent))
+        return {"ok": False, "error": f"Please wait {wait_sec}s before requesting another M-Pesa prompt."}
+    _PHONE_COOLDOWN[phone_254] = now
+
+    # Always bind to the active server Gameweek so users cannot spoof another GW
+    gw = STATE["next_gw"]
+    ref_id = f"CHIP_{gw}_{phone_254}_{int(now)}"
 
     if PAYMENT_PROVIDER == "DEMO":
         _set_cached(gw, phone_254=phone_254, ref_id=ref_id)
@@ -430,7 +554,7 @@ def api_stk_push(req: StkRequest):
 
     if PAYMENT_PROVIDER == "PAYSTACK":
         if not PAYSTACK_SECRET_KEY:
-            return {"ok": False, "error": "PAYSTACK_SECRET_KEY is not configured on the server."}
+            return {"ok": False, "error": "Payment configuration missing on the server."}
         try:
             res = requests.post(
                 "https://api.paystack.co/charge",
@@ -469,17 +593,23 @@ def api_stk_push(req: StkRequest):
                 }
             return {"ok": False, "error": res.get("message", "Paystack charge request failed.")}
         except Exception as exc:
-            return {"ok": False, "error": f"Paystack connection error: {exc}"}
+            logger.warning("Paystack STK error: %s", exc)
+            return {"ok": False, "error": "Payment service temporarily unavailable. Please try again."}
 
-    return {"ok": False, "error": f"Unsupported PAYMENT_PROVIDER: {PAYMENT_PROVIDER}"}
+    return {"ok": False, "error": "Unsupported payment provider configured."}
 
 
 @app.post("/api/pay/restore-phone")
-def api_restore_phone(req: RestorePhoneRequest):
+def api_restore_phone(req: RestorePhoneRequest, request: Request):
     phone_254 = normalize_ke_phone(req.phone)
     if not phone_254:
         return {"ok": False, "paid": False, "error": "Enter a valid Kenyan phone number (07... or 2547...)."}
-    gw = req.gw or STATE["next_gw"]
+
+    client_ip = _get_client_ip(request)
+    if not _allow_rate(f"restore:ip:{client_ip}", limit=12, window_sec=300):
+        return {"ok": False, "paid": False, "error": "Too many restore checks. Please wait a few minutes."}
+
+    gw = STATE["next_gw"]
     paid = verify_paystack_phone(phone_254, gw)
     if paid:
         return {
@@ -491,30 +621,53 @@ def api_restore_phone(req: RestorePhoneRequest):
     return {
         "ok": False,
         "paid": False,
-        "error": f"No successful GW{gw} payment found for +{phone_254} on Paystack.",
+        "error": f"No successful KES {UNLOCK_PRICE_KES} GW{gw} payment found for +{phone_254} on Paystack.",
     }
 
 
 @app.post("/api/payments/stk-callback")
-async def payment_webhook_callback(payload: dict, ref: Optional[str] = None):
+async def payment_webhook_callback(
+    request: Request,
+    x_paystack_signature: Optional[str] = Header(default=None),
+):
+    raw_body = await request.body()
+
+    if PAYMENT_PROVIDER == "PAYSTACK":
+        if not PAYSTACK_SECRET_KEY or not x_paystack_signature:
+            raise HTTPException(status_code=401, detail="Unauthorized webhook")
+        expected_sig = hmac.new(
+            PAYSTACK_SECRET_KEY.encode("utf-8"),
+            raw_body,
+            hashlib.sha512,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, x_paystack_signature):
+            raise HTTPException(status_code=401, detail="Invalid signature")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
     if payload.get("event") == "charge.success":
-        ps_ref = (payload.get("data") or {}).get("reference")
-        if ps_ref:
+        data = payload.get("data") or {}
+        ps_ref = str(data.get("reference") or "")
+        gw = STATE["next_gw"]
+        if _is_valid_paystack_tx(data, gw=gw):
+            parsed = _parse_ref(ps_ref)
+            if parsed:
+                _set_cached(gw, phone_254=parsed[1], ref_id=ps_ref)
             try:
                 mark_payment_paid(ps_ref)
             except Exception:
                 pass
-    if ref:
-        try:
-            mark_payment_paid(ref)
-        except Exception:
-            pass
     return {"status": "ok"}
 
 
 @app.get("/api/pay/status/{ref_id}")
 def api_pay_status(ref_id: str, phone: Optional[str] = None):
     gw = STATE["next_gw"]
+    if not _parse_ref(ref_id):
+        return {"paid": False}
     paid = has_pro_access(gw, ref_id=ref_id, phone=phone)
     return {"paid": paid}
 
