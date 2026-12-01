@@ -5,6 +5,7 @@ import json
 import random
 import sqlite3
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -27,8 +28,6 @@ from database import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("chipped")
-
-app = FastAPI(title="Chipped — FPL xPts, Best XI & Squad Advisor")
 
 # Environment configuration
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "DEMO").upper()
@@ -162,11 +161,15 @@ def sync_fpl_data(force: bool = False):
         logger.warning("FPL sync warning: %s", exc)
 
 
-@app.on_event("startup")
-def on_startup():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     init_db()
     ensure_extra_tables()
     sync_fpl_data(force=True)
+    yield
+
+
+app = FastAPI(title="Chipped — FPL xPts, Best XI & Squad Advisor", lifespan=lifespan)
 
 
 # --- Request Models ---
@@ -364,7 +367,6 @@ def api_dashboard(ref_id: Optional[str] = None, authorization: Optional[str] = H
                 }
             )
 
-    # Preview-first payload: top 5 public xPts + blurred/masked Pro XI if locked
     public_top = players[:6]
     pro_xi = best["xi"] if is_pro else [
         {
@@ -571,7 +573,7 @@ def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
     return {"paid": paid}
 
 
-# --- Upgraded Preview-First Matchday Frontend ---
+# --- Fantasy Premier League Styled Matchday Frontend ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -580,27 +582,29 @@ HTML_PAGE = """<!DOCTYPE html>
 <title>Chipped — FPL xPts, Best XI & Squad Advisor</title>
 <style>
   :root {
-    --bg: #070b14;
-    --bg-elevated: #0e1525;
-    --bg-card: #121b2e;
-    --bg-card-hover: #17233b;
-    --border: rgba(148, 163, 184, 0.14);
-    --border-accent: rgba(16, 185, 129, 0.42);
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --emerald: #10b981;
-    --emerald-bright: #34d399;
-    --cyan: #22d3ee;
-    --amber: #f59e0b;
-    --rose: #f43f5e;
+    --fpl-purple: #37003c;
+    --fpl-purple-dark: #220026;
+    --fpl-purple-deep: #150018;
+    --fpl-card: #2b0630;
+    --fpl-card-hover: #38093f;
+    --fpl-mint: #00ff87;
+    --fpl-mint-dim: rgba(0, 255, 135, 0.14);
+    --fpl-cyan: #04f5ff;
+    --fpl-pink: #ff2882;
+    --fpl-amber: #ffbe0b;
+    --fpl-rose: #ff3b6b;
+    --text: #ffffff;
+    --muted: #d4b8dc;
+    --border: rgba(255, 255, 255, 0.14);
+    --border-mint: rgba(0, 255, 135, 0.48);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
     background:
-      radial-gradient(900px 420px at 15% -5%, rgba(16, 185, 129, 0.14), transparent 60%),
-      radial-gradient(750px 380px at 90% 0%, rgba(34, 211, 238, 0.10), transparent 55%),
-      var(--bg);
+      radial-gradient(960px 440px at 12% -8%, rgba(0, 255, 135, 0.18), transparent 60%),
+      radial-gradient(820px 420px at 92% -4%, rgba(4, 245, 255, 0.16), transparent 58%),
+      linear-gradient(180deg, var(--fpl-purple) 0%, var(--fpl-purple-dark) 48%, var(--fpl-purple-deep) 100%);
     color: var(--text);
     min-height: 100vh;
     line-height: 1.5;
@@ -608,160 +612,162 @@ HTML_PAGE = """<!DOCTYPE html>
   .num { font-variant-numeric: tabular-nums; }
   .container { max-width: 1120px; margin: 0 auto; padding: 0 18px 64px; }
 
-  /* Top Navigation */
   .topbar {
     position: sticky; top: 0; z-index: 40;
     backdrop-filter: blur(14px);
-    background: rgba(7, 11, 20, 0.84);
-    border-bottom: 1px solid var(--border);
+    background: rgba(27, 2, 30, 0.88);
+    border-bottom: 2px solid var(--fpl-mint);
   }
   .topbar-inner {
-    max-width: 1120px; margin: 0 auto; padding: 14px 18px;
+    max-width: 1120px; margin: 0 auto; padding: 12px 18px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.25rem; letter-spacing: -0.02em; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 900; font-size: 1.25rem; letter-spacing: -0.02em; }
   .brand-badge {
-    width: 34px; height: 34px; border-radius: 10px;
-    background: linear-gradient(135deg, var(--emerald), var(--cyan));
-    color: #04130d; font-weight: 900; display: grid; place-items: center;
-    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.32);
+    width: 34px; height: 34px; border-radius: 8px;
+    background: linear-gradient(135deg, var(--fpl-mint), var(--fpl-cyan));
+    color: var(--fpl-purple-deep); font-weight: 900; display: grid; place-items: center;
+    box-shadow: 0 0 18px rgba(0, 255, 135, 0.35);
   }
-  .brand span.sub { font-size: 0.72rem; font-weight: 700; color: var(--emerald-bright); background: rgba(16,185,129,0.12); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-accent); }
+  .brand span.sub {
+    font-size: 0.7rem; font-weight: 800; color: var(--fpl-purple-deep);
+    background: var(--fpl-mint); padding: 2px 8px; border-radius: 4px; text-transform: uppercase;
+  }
   .nav-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
-  /* Buttons */
   .btn {
-    border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
-    padding: 9px 15px; border-radius: 10px; font-weight: 600; font-size: 0.88rem;
-    cursor: pointer; transition: all 0.16s ease; display: inline-flex; align-items: center; gap: 7px;
+    border: 1px solid var(--border); background: var(--fpl-card); color: var(--text);
+    padding: 9px 15px; border-radius: 6px; font-weight: 700; font-size: 0.88rem;
+    cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 7px;
   }
-  .btn:hover { background: var(--bg-card-hover); border-color: rgba(148,163,184,0.3); }
+  .btn:hover { background: var(--fpl-card-hover); border-color: var(--fpl-cyan); }
   .btn-primary {
-    background: linear-gradient(135deg, var(--emerald), #059669);
-    color: #03150e; border: none; font-weight: 800;
-    box-shadow: 0 8px 24px rgba(16, 185, 129, 0.28);
+    background: var(--fpl-mint);
+    color: var(--fpl-purple-deep); border: none; font-weight: 900;
+    box-shadow: 0 6px 20px rgba(0, 255, 135, 0.28);
   }
-  .btn-primary:hover { filter: brightness(1.06); transform: translateY(-1px); }
-  .btn-ghost { background: transparent; }
+  .btn-primary:hover { background: var(--fpl-cyan); transform: translateY(-1px); }
+  .btn-ghost { background: transparent; border-color: rgba(255, 255, 255, 0.22); }
 
-  /* Hero Preview Strip */
   .hero {
-    margin-top: 22px; padding: 24px; border-radius: 18px;
-    background: linear-gradient(145deg, rgba(18, 27, 46, 0.95), rgba(11, 18, 32, 0.98));
-    border: 1px solid var(--border);
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    margin-top: 22px; padding: 24px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(55, 0, 60, 0.95), rgba(29, 2, 33, 0.98));
+    border: 1px solid var(--border-mint);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
     display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; align-items: center;
   }
   @media (max-width: 820px) { .hero { grid-template-columns: 1fr; } }
   .hero-kicker {
-    display: inline-flex; align-items: center; gap: 8px; font-size: 0.78rem; font-weight: 700;
-    color: var(--cyan); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 8px;
+    display: inline-flex; align-items: center; gap: 8px; font-size: 0.76rem; font-weight: 800;
+    color: var(--fpl-mint); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 8px;
   }
-  .hero h1 { font-size: clamp(1.45rem, 2.7vw, 2.05rem); line-height: 1.18; letter-spacing: -0.02em; margin-bottom: 10px; }
+  .hero h1 { font-size: clamp(1.45rem, 2.7vw, 2.05rem); line-height: 1.16; letter-spacing: -0.02em; margin-bottom: 10px; }
   .hero p { color: var(--muted); font-size: 0.94rem; max-width: 56ch; margin-bottom: 16px; }
   .hero-cta-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 
   .gw-box {
-    background: rgba(7, 11, 20, 0.65); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
-    display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px;
+    background: rgba(21, 0, 24, 0.78); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;
   }
-  .stat-tile { background: var(--bg-card); border: 1px solid var(--border); border-radius: 11px; padding: 12px; }
-  .stat-label { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .stat-val { font-size: 1.25rem; font-weight: 800; margin-top: 2px; color: var(--text); }
-  .stat-val.accent { color: var(--emerald-bright); }
+  .stat-tile { background: var(--fpl-card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .stat-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }
+  .stat-val { font-size: 1.25rem; font-weight: 900; margin-top: 2px; color: var(--text); }
+  .stat-val.accent { color: var(--fpl-mint); }
 
-  /* Tabs */
   .tabs { display: flex; gap: 8px; margin: 22px 0 16px; overflow-x: auto; padding-bottom: 4px; }
   .tab-btn {
-    padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--bg-elevated); color: var(--muted); font-weight: 700; font-size: 0.88rem; cursor: pointer;
+    padding: 9px 16px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--fpl-card); color: var(--muted); font-weight: 800; font-size: 0.88rem; cursor: pointer;
     white-space: nowrap;
   }
   .tab-btn.active {
-    background: rgba(16, 185, 129, 0.14); color: var(--emerald-bright); border-color: var(--border-accent);
+    background: var(--fpl-mint); color: var(--fpl-purple-deep); border-color: var(--fpl-mint);
   }
   .panel { display: none; }
   .panel.active { display: block; }
 
-  /* Cards & Tables */
   .grid-2 { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
   @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
   .card {
-    background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+    background: var(--fpl-card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
   }
   .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 10px; }
-  .card-title { font-size: 1.02rem; font-weight: 800; }
-  .pill { font-size: 0.74rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: rgba(34,211,238,0.12); color: var(--cyan); }
-  .pill.pro { background: rgba(16,185,129,0.15); color: var(--emerald-bright); }
+  .card-title { font-size: 1.02rem; font-weight: 900; letter-spacing: -0.01em; }
+  .pill {
+    font-size: 0.72rem; font-weight: 800; padding: 3px 9px; border-radius: 4px;
+    background: rgba(4, 245, 255, 0.15); color: var(--fpl-cyan); text-transform: uppercase;
+  }
+  .pill.pro { background: var(--fpl-mint-dim); color: var(--fpl-mint); border: 1px solid var(--border-mint); }
 
   table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th { text-align: left; color: var(--muted); font-size: 0.74rem; text-transform: uppercase; padding: 8px 6px; border-bottom: 1px solid var(--border); }
-  td { padding: 10px 6px; border-bottom: 1px solid rgba(148,163,184,0.08); }
+  th { text-align: left; color: var(--muted); font-size: 0.72rem; text-transform: uppercase; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+  td { padding: 10px 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
   tr:last-child td { border-bottom: none; }
 
-  .fdr { display: inline-block; min-width: 24px; text-align: center; padding: 2px 7px; border-radius: 6px; font-weight: 800; font-size: 0.76rem; }
-  .fdr-1, .fdr-2 { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
-  .fdr-3 { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
-  .fdr-4, .fdr-5 { background: rgba(244, 63, 94, 0.22); color: #fda4af; }
+  .fdr { display: inline-block; min-width: 24px; text-align: center; padding: 2px 7px; border-radius: 3px; font-weight: 900; font-size: 0.76rem; }
+  .fdr-1 { background: #00ff87; color: #150018; }
+  .fdr-2 { background: #01b863; color: #ffffff; }
+  .fdr-3 { background: #e7e7e7; color: #1e1e1e; }
+  .fdr-4 { background: #ff005a; color: #ffffff; }
+  .fdr-5 { background: #80072d; color: #ffffff; }
 
-  /* Pitch Grid */
   .pitch {
     background:
-      repeating-linear-gradient(180deg, rgba(16,185,129,0.09) 0px, rgba(16,185,129,0.09) 38px, rgba(6,78,59,0.16) 38px, rgba(6,78,59,0.16) 76px);
-    border: 1px solid var(--border-accent); border-radius: 14px; padding: 16px;
+      linear-gradient(180deg, rgba(0, 168, 89, 0.32) 0%, rgba(0, 128, 66, 0.42) 50%, rgba(0, 168, 89, 0.32) 100%),
+      repeating-linear-gradient(180deg, rgba(255,255,255,0.06) 0px, rgba(255,255,255,0.06) 40px, transparent 40px, transparent 80px);
+    border: 2px solid rgba(0, 255, 135, 0.45); border-radius: 10px; padding: 16px;
     display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px;
   }
   .p-node {
-    background: rgba(11, 18, 32, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 10px;
+    background: rgba(25, 2, 29, 0.94); border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 8px; padding: 10px;
     position: relative;
   }
   .p-node.locked { filter: blur(3px); user-select: none; opacity: 0.65; }
-  .p-pos { font-size: 0.68rem; font-weight: 800; color: var(--cyan); }
-  .p-name { font-weight: 800; font-size: 0.92rem; margin: 2px 0; }
+  .p-pos { font-size: 0.68rem; font-weight: 900; color: var(--fpl-mint); }
+  .p-name { font-weight: 800; font-size: 0.92rem; margin: 2px 0; color: #ffffff; }
   .p-meta { font-size: 0.76rem; color: var(--muted); display: flex; justify-content: space-between; }
   .cap-tag {
-    position: absolute; top: 8px; right: 8px; background: var(--amber); color: #1f1300;
-    font-weight: 900; font-size: 0.68rem; padding: 1px 6px; border-radius: 6px;
+    position: absolute; top: 8px; right: 8px; background: var(--fpl-amber); color: #150018;
+    font-weight: 900; font-size: 0.68rem; padding: 1px 6px; border-radius: 4px;
   }
 
   .lock-banner {
-    margin-top: 14px; padding: 14px 16px; border-radius: 12px;
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(34, 211, 238, 0.08));
-    border: 1px solid var(--border-accent);
+    margin-top: 14px; padding: 14px 16px; border-radius: 8px;
+    background: linear-gradient(135deg, rgba(0, 255, 135, 0.16), rgba(4, 245, 255, 0.10));
+    border: 1px solid var(--border-mint);
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   }
 
-  /* Inputs & Modals */
   .field { margin-bottom: 12px; }
-  .field label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .field label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 700; }
   .input {
-    width: 100%; padding: 10px 12px; border-radius: 10px;
-    background: #080d18; border: 1px solid var(--border); color: var(--text); font-size: 0.92rem;
+    width: 100%; padding: 10px 12px; border-radius: 6px;
+    background: var(--fpl-purple-deep); border: 1px solid var(--border); color: var(--text); font-size: 0.92rem;
   }
-  .input:focus { outline: none; border-color: var(--emerald); }
+  .input:focus { outline: none; border-color: var(--fpl-mint); }
 
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(3, 7, 18, 0.78); backdrop-filter: blur(8px);
+    position: fixed; inset: 0; background: rgba(15, 0, 24, 0.82); backdrop-filter: blur(8px);
     display: none; place-items: center; padding: 16px; z-index: 60;
   }
   .modal-backdrop.open { display: grid; }
   .modal {
-    width: 100%; max-width: 420px; background: var(--bg-elevated);
-    border: 1px solid var(--border); border-radius: 18px; padding: 22px;
-    box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+    width: 100%; max-width: 420px; background: var(--fpl-purple-dark);
+    border: 1px solid var(--border-mint); border-radius: 12px; padding: 22px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
   }
-  .modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 12px 0 16px; background: #080d18; padding: 4px; border-radius: 10px; }
-  .modal-tab { padding: 8px; border: none; border-radius: 8px; background: transparent; color: var(--muted); font-weight: 700; cursor: pointer; }
-  .modal-tab.active { background: var(--bg-card); color: var(--text); }
-  .msg { font-size: 0.84rem; margin-top: 10px; color: var(--emerald-bright); min-height: 20px; }
-  .msg.err { color: #fda4af; }
+  .modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 12px 0 16px; background: var(--fpl-purple-deep); padding: 4px; border-radius: 6px; }
+  .modal-tab { padding: 8px; border: none; border-radius: 4px; background: transparent; color: var(--muted); font-weight: 800; cursor: pointer; }
+  .modal-tab.active { background: var(--fpl-mint); color: var(--fpl-purple-deep); }
+  .msg { font-size: 0.84rem; margin-top: 10px; color: var(--fpl-mint); min-height: 20px; }
+  .msg.err { color: #ff85a8; }
 
   footer {
     margin-top: 38px; padding-top: 18px; border-top: 1px solid var(--border);
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
     color: var(--muted); font-size: 0.82rem;
   }
-  footer a { color: var(--cyan); text-decoration: none; }
+  footer a { color: var(--fpl-mint); text-decoration: none; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -771,7 +777,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="brand">
       <div class="brand-badge">C</div>
       <span>Chipped</span>
-      <span class="sub">FPL ANALYTICS</span>
+      <span class="sub">FPL</span>
     </div>
     <div class="nav-actions" id="navActions">
       <button class="btn btn-ghost" onclick="openAuthModal('login')">Log In</button>
@@ -783,7 +789,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <main class="container">
   <section class="hero">
     <div>
-      <div class="hero-kicker">Matchday Intelligence · Kenyan FPL Hub</div>
+      <div class="hero-kicker">Fantasy Premier League Hub · Kenya</div>
       <h1>Outsmart every Gameweek deadline with xPts, Best XI &amp; Squad Advisor.</h1>
       <p>Preview top projected scorers and fixture difficulty free. Sign in to link your FPL Team ID and unlock full Best XI captaincy, transfer upgrades, and chip timing for KES <span id="heroPrice">20</span>.</p>
       <div class="hero-cta-row">
@@ -817,7 +823,6 @@ HTML_PAGE = """<!DOCTYPE html>
     <button class="tab-btn" onclick="switchTab('fixtures', this)">Fixtures &amp; Injury Ticker</button>
   </div>
 
-  <!-- Tab 1: Overview & Best XI -->
   <section id="tab-overview" class="panel active">
     <div class="grid-2">
       <div class="card">
@@ -850,7 +855,6 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Tab 2: My Team -->
   <section id="tab-myteam" class="panel">
     <div class="card">
       <div class="card-head">
@@ -867,7 +871,6 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Tab 3: Fixtures & Injuries -->
   <section id="tab-fixtures" class="panel">
     <div class="grid-2">
       <div class="card">
@@ -899,7 +902,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </footer>
 </main>
 
-<!-- Auth Modal (Login / Register with OTP) -->
 <div class="modal-backdrop" id="authModal">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -950,7 +952,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Paystack Pro Unlock Modal -->
 <div class="modal-backdrop" id="payModal">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -1168,7 +1169,7 @@ async function loadDashboard() {
   document.getElementById("bestXiPitch").innerHTML = DASH.best_xi.xi.map(p => `
     <div class="p-node ${p.locked ? "locked" : ""}">
       ${p.id === DASH.best_xi.captain_id && !p.locked ? `<span class="cap-tag">C</span>` : ""}
-      ${p.id === DASH.best_xi.vice_id && !p.locked ? `<span class="cap-tag" style="background:var(--cyan);">VC</span>` : ""}
+      ${p.id === DASH.best_xi.vice_id && !p.locked ? `<span class="cap-tag" style="background:var(--fpl-cyan);">VC</span>` : ""}
       <div class="p-pos">${p.pos} · ${p.team}</div>
       <div class="p-name">${p.name}</div>
       <div class="p-meta num"><span>${p.opp}</span><strong>${p.xpts} xPts</strong></div>
@@ -1228,7 +1229,7 @@ async function analyzeMyTeam() {
   const q = REF_ID ? `?ref_id=${encodeURIComponent(REF_ID)}` : "";
   const res = await fetch(`/api/my-team/${tid}${q}`, { headers: authHeaders() }).then(r => r.json());
   if (!res.ok) {
-    out.innerHTML = `<span style="color:#fda4af;">${res.error}</span>`;
+    out.innerHTML = `<span style="color:#ff85a8;">${res.error}</span>`;
     if (res.locked) handleUnlockClick();
     return;
   }
