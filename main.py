@@ -577,13 +577,14 @@ def api_pay_status(ref_id: str, authorization: Optional[str] = Header(None)):
     return {"paid": paid}
 
 
-# --- Premium Football Pitch & Gold Frontend ---
+# --- Premium Football Pitch & Gold Frontend with Chipped Symbol ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Chipped — Matchday FPL Intelligence &amp; Best XI</title>
+<link rel="icon" type="image/jpeg" href="/static/hero.jpg" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Oswald:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -599,11 +600,10 @@ HTML_PAGE = """<!DOCTYPE html>
     --surface: #0b1610;
     --card: #0f1e16;
     --card-hover: #152b20;
-    --border: rgba(245, 197, 66, 0.22);
+    --border: rgba(245, 197, 66, 0.24);
     --border-subtle: rgba(182, 224, 199, 0.14);
     --text: #f4f9f6;
     --muted: #9eb8a8;
-    --cyan: #38bdf8;
     --rose: #fb7185;
   }
 
@@ -620,11 +620,9 @@ HTML_PAGE = """<!DOCTYPE html>
     line-height: 1.5;
   }
 
-  .display-font { font-family: "Bebas Neue", "Oswald", sans-serif; letter-spacing: 0.04em; }
-  .sport-font { font-family: "Oswald", sans-serif; letter-spacing: 0.03em; }
   .num { font-variant-numeric: tabular-nums; }
 
-  /* Navbar */
+  /* Navbar with Chipped Image Symbol */
   .topbar {
     position: sticky; top: 0; z-index: 45;
     backdrop-filter: blur(14px);
@@ -635,16 +633,13 @@ HTML_PAGE = """<!DOCTYPE html>
     max-width: 1180px; margin: 0 auto; padding: 12px 18px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand-crest {
-    width: 38px; height: 38px; border-radius: 10px;
-    background: linear-gradient(145deg, var(--pitch), var(--pitch-deep));
-    border: 1.5px solid var(--gold);
-    color: var(--gold);
-    display: grid; place-items: center;
-    box-shadow: 0 4px 18px rgba(245, 197, 66, 0.22);
+  .brand { display: flex; align-items: center; gap: 11px; }
+  .brand-logo {
+    width: 44px; height: 44px; border-radius: 12px; object-fit: cover;
+    border: 2px solid var(--gold);
+    box-shadow: 0 4px 18px rgba(245, 197, 66, 0.28);
   }
-  .brand-name { font-family: "Bebas Neue", sans-serif; font-size: 1.75rem; line-height: 1; color: var(--text); letter-spacing: 0.05em; }
+  .brand-name { font-family: "Bebas Neue", "Oswald", sans-serif; font-size: 1.8rem; line-height: 1; color: var(--text); letter-spacing: 0.05em; }
   .brand-tag {
     font-size: 0.7rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em;
     color: var(--gold); background: var(--gold-dim); border: 1px solid var(--border);
@@ -677,7 +672,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .hero-full {
     position: relative;
     width: 100%;
-    min-height: 440px;
+    min-height: 450px;
     display: flex;
     align-items: center;
     overflow: hidden;
@@ -693,19 +688,22 @@ HTML_PAGE = """<!DOCTYPE html>
     display: grid; grid-template-columns: 1.25fr 0.85fr; gap: 24px; align-items: center;
   }
   @media (max-width: 860px) {
-    .hero-full { min-height: 390px; }
+    .hero-full { min-height: 400px; }
     .hero-content { grid-template-columns: 1fr; padding: 36px 18px; }
   }
-  .hero-eyebrow {
-    display: inline-flex; align-items: center; gap: 8px;
-    background: rgba(11, 107, 58, 0.55); border: 1px solid var(--gold);
-    color: var(--gold-bright); padding: 4px 12px; border-radius: 999px;
-    font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em;
+  .hero-symbol-chip {
+    display: inline-flex; align-items: center; gap: 9px;
+    background: rgba(9, 18, 13, 0.82); border: 1px solid var(--gold);
+    color: var(--gold-bright); padding: 5px 12px 5px 6px; border-radius: 999px;
+    font-size: 0.74rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em;
     margin-bottom: 12px;
+  }
+  .hero-symbol-chip img {
+    width: 24px; height: 24px; border-radius: 50%; object-fit: cover; border: 1px solid var(--gold);
   }
   .hero-full h1 {
     font-family: "Bebas Neue", "Oswald", sans-serif;
-    font-size: clamp(2.6rem, 5.2vw, 4.1rem);
+    font-size: clamp(2.6rem, 5.2vw, 4.15rem);
     line-height: 0.98; letter-spacing: 0.03em;
     color: var(--text); margin-bottom: 12px;
     text-shadow: 0 4px 24px rgba(0, 0, 0, 0.65);
@@ -717,30 +715,30 @@ HTML_PAGE = """<!DOCTYPE html>
   .hero-btns { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 
   .matchday-strip {
-    background: rgba(9, 18, 13, 0.86);
+    background: rgba(9, 18, 13, 0.88);
     backdrop-filter: blur(10px);
     border: 1px solid var(--border);
     border-radius: 16px; padding: 16px;
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px;
   }
   .kpi-box {
-    background: rgba(15, 30, 22, 0.9);
+    background: rgba(15, 30, 22, 0.92);
     border: 1px solid var(--border-subtle);
     border-radius: 12px; padding: 12px;
   }
   .kpi-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 700; }
   .kpi-val { font-family: "Oswald", sans-serif; font-size: 1.35rem; font-weight: 700; margin-top: 2px; }
   .kpi-val.gold { color: var(--gold); }
-  .kpi-val.pitch-txt { color: #5eead4; }
+  .kpi-val.pitch-txt { color: #86efac; }
 
-  /* Pitch-Line & Football Icon Divider */
+  /* Pitch-Line & Chipped Symbol Divider */
   .pitch-divider {
     max-width: 1180px; margin: 24px auto 0; padding: 0 18px;
     display: flex; align-items: center; gap: 14px;
   }
   .pitch-line-track {
     flex: 1; height: 2px; position: relative;
-    background: linear-gradient(90deg, transparent, rgba(245, 197, 66, 0.45), rgba(18, 140, 78, 0.55), transparent);
+    background: linear-gradient(90deg, transparent, rgba(245, 197, 66, 0.48), rgba(18, 140, 78, 0.58), transparent);
   }
   .pitch-line-track::after {
     content: ""; position: absolute; left: 50%; top: 50%;
@@ -749,14 +747,13 @@ HTML_PAGE = """<!DOCTYPE html>
     transform: translate(-50%, -50%);
     pointer-events: none;
   }
-  .ball-icon {
-    width: 34px; height: 34px; border-radius: 50%;
-    background: var(--card); border: 1.5px solid var(--gold);
-    color: var(--gold); display: grid; place-items: center; flex-shrink: 0;
-    box-shadow: 0 0 16px rgba(245, 197, 66, 0.2);
+  .divider-symbol {
+    width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0;
+    border: 2px solid var(--gold);
+    box-shadow: 0 0 18px rgba(245, 197, 66, 0.25);
   }
 
-  /* Container & Navigation Tabs */
+  /* Container & Tabs */
   .container { max-width: 1180px; margin: 0 auto; padding: 18px 18px 64px; }
   .tabs { display: flex; gap: 8px; margin-bottom: 18px; overflow-x: auto; padding-bottom: 4px; }
   .tab-btn {
@@ -795,7 +792,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge-gold { background: var(--gold-dim); color: var(--gold); border: 1px solid var(--border); }
   .badge-pitch { background: rgba(11, 107, 58, 0.35); color: #86efac; border: 1px solid rgba(18, 140, 78, 0.55); }
 
-  /* Player Cards with Position Badges, Form & Hover */
+  /* Player Cards */
   .player-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 11px;
   }
@@ -909,7 +906,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
   footer {
     margin-top: 32px; padding-top: 18px; border-top: 1px solid var(--border);
-    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
     color: var(--muted); font-size: 0.83rem;
   }
   footer a { color: var(--gold); text-decoration: none; }
@@ -920,12 +917,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <header class="topbar">
   <div class="topbar-inner">
     <div class="brand">
-      <div class="brand-crest" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="12" cy="12" r="9"/>
-          <polygon points="12,7.5 15.8,10.3 14.3,14.8 9.7,14.8 8.2,10.3" fill="currentColor" stroke="none"/>
-        </svg>
-      </div>
+      <img class="brand-logo" src="/static/hero.jpg" alt="Chipped symbol" />
       <span class="brand-name">CHIPPED</span>
       <span class="brand-tag">Matchday XI</span>
     </div>
@@ -940,11 +932,8 @@ HTML_PAGE = """<!DOCTYPE html>
 <section class="hero-full">
   <div class="hero-content">
     <div>
-      <div class="hero-eyebrow">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-          <circle cx="12" cy="12" r="9"/>
-          <path d="M12 3v18M3 12h18"/>
-        </svg>
+      <div class="hero-symbol-chip">
+        <img src="/static/hero.jpg" alt="Chipped mascot" />
         <span>Premier League Gameweek Hub</span>
       </div>
       <h1>Rule the Pitch Every <span>Gameweek</span></h1>
@@ -979,15 +968,10 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </section>
 
-<!-- Pitch-Line & Football Divider -->
-<div class="pitch-divider" role="separator" aria-label="Pitch divider">
+<!-- Pitch-Line Divider with Chipped Symbol -->
+<div class="pitch-divider" role="separator" aria-label="Chipped pitch divider">
   <div class="pitch-line-track"></div>
-  <div class="ball-icon" title="Chipped Matchday">
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <circle cx="12" cy="12" r="9"/>
-      <polygon points="12,7.5 15.8,10.3 14.3,14.8 9.7,14.8 8.2,10.3" fill="currentColor" stroke="none"/>
-    </svg>
-  </div>
+  <img class="divider-symbol" src="/static/hero.jpg" alt="Chipped emblem" />
   <div class="pitch-line-track"></div>
 </div>
 
@@ -1030,12 +1014,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <!-- Pitch Divider before Scoreboard -->
     <div class="pitch-divider" style="padding:0;margin:24px 0 18px;" role="separator">
       <div class="pitch-line-track"></div>
-      <div class="ball-icon">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="12" cy="12" r="9"/>
-          <path d="M12 3v18M3 12h18"/>
-        </svg>
-      </div>
+      <img class="divider-symbol" src="/static/hero.jpg" alt="Chipped emblem" />
       <div class="pitch-line-track"></div>
     </div>
 
@@ -1114,7 +1093,10 @@ HTML_PAGE = """<!DOCTYPE html>
   </section>
 
   <footer>
-    <div><strong class="sport-font" style="color:var(--gold);">CHIPPED</strong> · FPL Matchday Analytics &amp; Squad Advisor</div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <img src="/static/hero.jpg" alt="Chipped" style="width:24px;height:24px;border-radius:6px;object-fit:cover;border:1px solid var(--gold);" />
+      <span><strong class="sport-font" style="color:var(--gold);">CHIPPED</strong> · FPL Matchday Analytics &amp; Squad Advisor</span>
+    </div>
     <div id="footerLinks"></div>
   </footer>
 </main>
