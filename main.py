@@ -13,7 +13,7 @@ from typing import Optional
 import requests
 from fastapi import FastAPI, Header, HTTPException, Path, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from database import (
@@ -682,6 +682,29 @@ def evaluate_chip_strategy(
     }
 
 
+@app.get("/robots.txt", response_class=PlainTextResponse, include_in_schema=False)
+def robots_txt():
+    return (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /api/\n"
+        "Sitemap: https://chipped.co.ke/sitemap.xml\n"
+    )
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+def sitemap_xml():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://chipped.co.ke/</loc>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>"""
+    return Response(content=xml, media_type="application/xml")
+
+
 @app.get("/api/dashboard")
 def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
     sync_fpl_data()
@@ -1184,6 +1207,12 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta name="theme-color" content="#37003c" />
 <title>Chipped — FPL xPts, Optimal Squad &amp; Rate My Team</title>
 <meta name="description" content="Mathematically optimal FPL Best XI, expected points (xPts), low-ownership differentials, and Rate My Team advisor for Kenya. Unlock Pro with M-Pesa." />
+<meta name="robots" content="index, follow" />
+<link rel="canonical" href="https://chipped.co.ke/" />
+<meta property="og:title" content="Chipped — FPL xPts, Optimal Squad &amp; Rate My Team" />
+<meta property="og:description" content="Mathematically optimal FPL Best XI, expected points (xPts), low-ownership differentials, and Rate My Team advisor for Kenya." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://chipped.co.ke/" />
 <style>
   :root {
     --fpl-purple: #37003c;
@@ -2002,7 +2031,6 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <!-- GUIDE VIEW -->
   <div id="view-guide" class="view-section">
-    <!-- HOW CHIPPED WORKS SECTION -->
     <div id="howItWorksSection">
       <div class="sec-kicker">Getting Started</div>
       <div class="sec-header">
@@ -2050,19 +2078,19 @@ HTML_PAGE = """<!DOCTYPE html>
           <ul class="guide-list">
             <li><strong>Differentials &amp; Market Watch:</strong> Spot low-ownership (&lt;8%) rank climbers and GW transfer momentum.</li>
             <li><strong>Steady Gameweek Improvements:</strong> Refinements shipped week by week ahead of Premier League deadlines.</li>
-            <li><strong>Pro Tournaments Coming Soon:</strong> Competitive weekly Gameweek leaderboards for Pro managers in Phase 2.</li>
+            <li><strong>Pro Tournaments Coming Soon:</strong> Competitive weekly Gameweek leaderboards for Pro managers.</li>
           </ul>
         </div>
       </div>
 
-      <div class="sec-header" style="margin-top:6px;"><div><h2>Common questions</h2></div></div>
+      <div class="sec-header" style="margin-top:6px;"><div><h2>Frequently asked questions</h2></div></div>
       <div class="faq">
         <details><summary>What does xPts mean?</summary><p>Expected points for the next Gameweek. We blend FPL’s own expected points (65%) with recent form (35%), boost easier fixtures and trim tougher ones, then multiply by the player’s chance of playing. A blank Gameweek is 0.</p></details>
         <details><summary>How is the Best Squad picked?</summary><p>An optimiser picks the 15 players with the highest total xPts that fit a £100m budget: 2 goalkeepers, 5 defenders, 5 midfielders, 3 forwards and at most 3 per club. Anyone below a 75% chance of playing is left out. The best XI and formation come from that squad, and the captain is its top xPts player.</p></details>
         <details><summary>How accurate is the Price Watch?</summary><p>It is an estimate from net transfers relative to ownership. FPL does not publish its price algorithm, so a high pressure score means a move is more likely, not guaranteed.</p></details>
         <details><summary>I paid already. How do I get access back?</summary><p>Tap <strong>Paid Number</strong> and enter the phone number you paid with. Your pass covers the current Gameweek on any device.</p></details>
         <details><summary>Is paying safe?</summary><p>You approve an M-Pesa prompt on your own phone with your own PIN. Chipped never sees or stores your PIN.</p></details>
-        <details><summary>How do you track accuracy?</summary><p>Each Gameweek we log the top captain pick before the deadline, then record the points it scored after FPL finalises the results. The table above shows every settled week.</p></details>
+        <details><summary>How do you track accuracy?</summary><p>Each Gameweek we log the top captain pick before the deadline, then record the points it scored after FPL finalises the results. The accuracy table on the Hub shows every settled week.</p></details>
         <details><summary>Does Chipped work on my phone?</summary><p>Yes. The layout adapts to phones and desktops, and on a phone the main sections sit in a bar at the bottom of the screen.</p></details>
       </div>
     </div>
@@ -2164,7 +2192,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <button class="btn" onclick="closeModals();switchView('prices')">Price Watch &amp; Transfers</button>
       <button class="btn" onclick="closeModals();switchView('scout')">Differentials &amp; Value</button>
       <button class="btn" onclick="closeModals();switchView('fixtures')">Fixtures &amp; News</button>
-      <button class="btn" onclick="closeModals();switchView('guide')">How It Works</button>
+      <button class="btn" onclick="closeModals();switchView('guide')">How It Works &amp; FAQ</button>
       <button class="btn" onclick="closeModals();openRestoreModal()">Paid Number</button>
     </div>
   </div>
