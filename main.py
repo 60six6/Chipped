@@ -54,6 +54,7 @@ STATE = {
     "fixtures": [],
     "last_sync": 0,
     "upcoming": {},
+    "squad": None,
     "finished_gws": set(),
 }
 
@@ -245,6 +246,11 @@ def sync_fpl_data(force: bool = False):
         players.sort(key=lambda x: x["xpts"], reverse=True)
         STATE["players"] = players
         STATE["last_sync"] = now
+        try:
+            STATE["squad"] = build_best_squad(players)
+        except Exception as exc:
+            logger.warning("Squad optimiser warning: %s", exc)
+            STATE["squad"] = None
         _log_and_settle_captains()
     except Exception as exc:
         logger.warning("FPL sync warning: %s", exc)
@@ -253,8 +259,7 @@ def sync_fpl_data(force: bool = False):
 def _log_and_settle_captains():
     """Record the model's top captain each GW (refreshed until settled) and fill in real points once FPL finalises a GW."""
     try:
-        best = build_best_xi(STATE["players"])
-        cap = next((p for p in best["xi"] if p["id"] == best["captain_id"]), None)
+        cap = next((p for p in STATE["players"] if p["chance"] >= 75 and p["fixture_count"] > 0), None)
         if cap:
             log_captain_pick(STATE["next_gw"], cap["id"], cap["name"], cap["team"], cap["xpts"])
         for row in pending_captain_picks():
@@ -435,6 +440,138 @@ def has_pro_access(gw: int, ref_id: Optional[str] = None, phone: Optional[str] =
     return False
 
 
+def _select_xi(squad: list):
+    """Pick the best valid XI (and bench order) from a 15-man squad."""
+    gks = sorted([p for p in squad if p["pos"] == "GKP"], key=lambda x: x["xpts"], reverse=True)
+    out = sorted([p for p in squad if p["pos"] != "GKP"], key=lambda x: x["xpts"], reverse=True)
+    mins = {"DEF": 3, "MID": 2, "FWD": 1}
+    maxs = {"DEF": 5, "MID": 5, "FWD": 3}
+    xi = [gks[0]]
+    chosen = {gks[0]["id"]}
+    counts = {"DEF": 0, "MID": 0, "FWD": 0}
+    for pos, m in mins.items():
+        for p in [o for o in out if o["pos"] == pos][:m]:
+            xi.append(p)
+            chosen.add(p["id"])
+            counts[pos] += 1
+    for p in out:
+        if len(xi) >= 11:
+            break
+        if p["id"] not in chosen and counts[p["pos"]] < maxs[p["pos"]]:
+            xi.append(p)
+            chosen.add(p["id"])
+            counts[p["pos"]] += 1
+    bench = gks[1:2] + [p for p in out if p["id"] not in chosen]
+    return xi, bench, f"{counts['DEF']}-{counts['MID']}-{counts['FWD']}"
+
+
+def build_best_squad(players: list, budget: float = 100.0) -> Optional[dict]:
+    """Highest total-xPts 15-man squad under budget: 2 GKP / 5 DEF / 5 MID / 3 FWD, max 3 per club.
+
+    Lagrangian search on price, then single-swap polishing. Players under 75% chance of playing are excluded.
+    """
+    need = {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}
+    pool = [p for p in players if p["chance"] >= 75 and p["price"] > 0]
+
+    def pick(lam: float):
+        left = dict(need)
+        clubs = defaultdict(int)
+        squad = []
+        for p in sorted(pool, key=lambda q: q["xpts"] - lam * q["price"], reverse=True):
+            if left[p["pos"]] > 0 and clubs[p["team_id"]] < 3:
+                squad.append(p)
+                left[p["pos"]] -= 1
+                clubs[p["team_id"]] += 1
+        return squad if len(squad) == 15 else None
+
+    def cost(sq):
+        return round(sum(p["price"] for p in sq), 1)
+
+    def total(sq):
+        return sum(p["xpts"] for p in sq)
+
+    best = None
+    lo, hi = 0.0, 3.0
+    if pick(hi) is None:
+        return None
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        sq = pick(mid)
+        if sq and cost(sq) <= budget:
+            hi = mid
+            if best is None or total(sq) > total(best):
+                best = sq
+        else:
+            lo = mid
+    sq = pick(hi)
+    if sq and cost(sq) <= budget and (best is None or total(sq) > total(best)):
+        best = sq
+    if best is None:
+        return None
+
+    best = list(best)
+    for _ in range(40):
+        ids = {p["id"] for p in best}
+        clubs = defaultdict(int)
+        for p in best:
+            clubs[p["team_id"]] += 1
+        spent = cost(best)
+        top = None
+        for out_p in best:
+            for cand in pool:
+                if cand["pos"] != out_p["pos"] or cand["id"] in ids:
+                    continue
+                if cand["team_id"] != out_p["team_id"] and clubs[cand["team_id"]] >= 3:
+                    continue
+                if round(spent - out_p["price"] + cand["price"], 1) > budget:
+                    continue
+                gain = cand["xpts"] - out_p["xpts"]
+                if gain > 1e-9 and (top is None or gain > top[0]):
+                    top = (gain, out_p, cand)
+        if not top:
+            break
+        best[best.index(top[1])] = top[2]
+
+    xi, bench, formation = _select_xi(best)
+    ranked = sorted(xi, key=lambda x: x["xpts"], reverse=True)
+    cap, vice = ranked[0], ranked[1]
+    xi_xpts = round(sum(p["xpts"] * (2 if p["id"] == cap["id"] else 1) for p in xi), 1)
+    return {
+        "squad": best,
+        "xi": xi,
+        "bench": bench,
+        "formation": formation,
+        "captain_id": cap["id"],
+        "vice_id": vice["id"],
+        "xi_xpts": xi_xpts,
+        "squad_xpts": round(xi_xpts + sum(p["xpts"] for p in bench), 1),
+        "cost": cost(best),
+        "budget": budget,
+    }
+
+
+def _squad_view(sd: dict, is_pro: bool) -> dict:
+    order = {"GKP": 0, "DEF": 1, "MID": 2, "FWD": 3}
+    xi = sorted(sd["xi"], key=lambda p: (order[p["pos"]], -p["xpts"]))
+
+    def full(p):
+        return {"id": p["id"], "name": p["name"], "team": p["team"], "pos": p["pos"], "price": p["price"],
+                "xpts": p["xpts"], "opp": p["opp"], "fdr": p["fdr"], "locked": False}
+
+    def masked(p, i):
+        return {"id": -(i + 1), "name": "PRO PICK", "team": "•••", "pos": p["pos"], "price": p["price"],
+                "xpts": p["xpts"], "opp": "Unlock Pro", "fdr": p["fdr"], "locked": True}
+
+    if is_pro:
+        xi_v = [full(p) for p in xi]
+        bench_v = [full(p) for p in sd["bench"]]
+    else:
+        xi_v = [full(p) if i < 2 else masked(p, i) for i, p in enumerate(xi)]
+        bench_v = [masked(p, 100 + i) for i, p in enumerate(sd["bench"])]
+    return {"xi": xi_v, "bench": bench_v, "formation": sd["formation"], "cost": sd["cost"],
+            "budget": sd["budget"], "xi_xpts": sd["xi_xpts"], "squad_xpts": sd["squad_xpts"]}
+
+
 def build_best_xi(players: list) -> dict:
     quotas = {"GKP": 1, "DEF": 4, "MID": 4, "FWD": 2}
     xi = []
@@ -591,12 +728,12 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
         }
 
     risers = sorted([p for p in players if p["price_pressure"] > 0 and p["selected_by"] >= 0.5],
-                    key=lambda x: x["price_pressure"], reverse=True)[:4]
+                    key=lambda x: x["price_pressure"], reverse=True)[:8]
     fallers = sorted([p for p in players if p["price_pressure"] < 0 and p["selected_by"] >= 0.5],
-                     key=lambda x: x["price_pressure"])[:4]
+                     key=lambda x: x["price_pressure"])[:8]
     price_watch = [_pw(p) for p in risers + fallers]
 
-    cap_pool = [p for p in players if p["chance"] >= 75 and p["fixture_count"] > 0][:5]
+    cap_pool = [p for p in players if p["chance"] >= 75 and p["fixture_count"] > 0][:8]
     captain_options = (
         [
             {"name": p["name"], "team": p["team"], "opp": p["opp"], "fdr": p["fdr"],
@@ -651,7 +788,36 @@ def api_dashboard(ref_id: Optional[str] = None, phone: Optional[str] = None):
         ]
     )
 
+    squad_data = STATE.get("squad")
+    squad_view = None
+    if squad_data:
+        squad_view = _squad_view(squad_data, is_pro)
+        pro_xi = squad_view["xi"]
+        best = {
+            "xi": squad_data["xi"],
+            "captain_id": squad_data["captain_id"],
+            "vice_id": squad_data["vice_id"],
+            "total_xpts": squad_data["xi_xpts"],
+        }
+
+    strong_up = sum(1 for p in players if p["price_pressure"] >= 60 and p["selected_by"] >= 0.5)
+    strong_down = sum(1 for p in players if p["price_pressure"] <= -60 and p["selected_by"] >= 0.5)
+    brief = [f"GW{gw}:"]
+    if is_pro and captain_options and not captain_options[0]["locked"]:
+        c0 = captain_options[0]
+        brief.append(f"{c0['name']} leads our captain list at {c0['xpts'] * 2:.1f} points with the armband ({c0['opp']}).")
+    elif players:
+        brief.append(f"{players[0]['name']} tops our xPts table at {players[0]['xpts']} ({players[0]['opp']}).")
+    brief.append(
+        f"{strong_up} players face strong rise pressure and {strong_down} strong fall pressure, so check Price Watch before you lock your team."
+    )
+    if value_picks:
+        v0 = value_picks[0]
+        brief.append(f"Best value right now: {v0['name']} at £{v0['price']:.1f}m ({v0['xpts']} xPts).")
+
     return {
+        "briefing": " ".join(brief),
+        "squad": squad_view,
         "gw": gw,
         "deadline_time": STATE["deadline_time"],
         "price_kes": UNLOCK_PRICE_KES,
@@ -880,7 +1046,7 @@ def api_stk_push(req: StkRequest, request: Request):
                         "display_text", f"Payment prompt sent to +{phone_254}. Enter your PIN to unlock Pro."
                     ),
                 }
-            return {"ok": False, "error": res.get("message", "Paystack charge request failed.")}
+            return {"ok": False, "error": res.get("message", "Payment request failed. Please try again.")}
         except Exception as exc:
             logger.warning("Paystack STK error: %s", exc)
             return {"ok": False, "error": "Payment service temporarily unavailable. Please try again."}
@@ -910,7 +1076,7 @@ def api_restore_phone(req: RestorePhoneRequest, request: Request):
     return {
         "ok": False,
         "paid": False,
-        "error": f"No successful KES {UNLOCK_PRICE_KES} GW{gw} payment found for +{phone_254} on Paystack.",
+        "error": f"No successful KES {UNLOCK_PRICE_KES} GW{gw} payment found for +{phone_254}.",
     }
 
 
@@ -959,6 +1125,34 @@ def api_pay_status(ref_id: str, phone: Optional[str] = None):
         return {"paid": False}
     paid = has_pro_access(gw, ref_id=ref_id, phone=phone)
     return {"paid": paid}
+
+
+@app.get("/api/players")
+def api_players(ref_id: Optional[str] = None, phone: Optional[str] = None):
+    sync_fpl_data()
+    gw = STATE["next_gw"]
+    is_pro = has_pro_access(gw, ref_id=ref_id, phone=normalize_ke_phone(phone or ""))
+    rows = []
+    for rank, p in enumerate(STATE["players"]):
+        visible = is_pro or rank < 15
+        rows.append({
+            "id": p["id"], "name": p["name"], "team_id": p["team_id"], "team": p["team"], "pos": p["pos"],
+            "price": p["price"], "selected_by": p["selected_by"], "form": p["form"], "ep_next": p["ep_next"],
+            "chance": p["chance"], "opp": p["opp"], "fdr": p["fdr"], "fixture_count": p["fixture_count"],
+            "news": p["news"], "price_pressure": p["price_pressure"], "net_transfers": p["net_transfers"],
+            "xpts": p["xpts"] if visible else None,
+            "value_ratio": p["value_ratio"] if visible else None,
+        })
+    if not is_pro:
+        rows.sort(key=lambda r: r["id"])  # do not leak the xPts ranking through ordering
+    return {
+        "ok": True, "gw": gw, "is_pro": is_pro, "free_rows": 15, "players": rows,
+        "teams": sorted(
+            [{"id": t["id"], "short": t["short"], "name": t["name"]} for t in STATE["teams"].values()],
+            key=lambda t: t["name"],
+        ),
+        "fixtures": {str(tid): fx for tid, fx in STATE["upcoming"].items()},
+    }
 
 
 @app.get("/health")
@@ -1368,6 +1562,40 @@ HTML_PAGE = """<!DOCTYPE html>
     .hero-actions .btn { flex: 1 1 100%; justify-content: center; }
     .nav-actions .btn { padding: 8px 10px; }
   }
+
+  /* ---- v3: multi-page layout ---- */
+  .briefing { margin-bottom: 22px; border-color: var(--border-mint); }
+  .briefing-text { font-size: 1rem; color: var(--text); max-width: 80ch; }
+  .tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 30px; }
+  @media (max-width: 880px) { .tool-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .tool-grid { grid-template-columns: 1fr; } }
+  .tool-tile { text-align: left; cursor: pointer; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 4px; transition: border-color 0.15s; }
+  .tool-tile:hover { border-color: var(--fpl-mint); }
+  .tool-tile strong { font-size: 0.98rem; font-weight: 900; }
+  .tool-tile span { font-size: 0.82rem; color: var(--muted); }
+  .bench-title { font-size: 0.76rem; font-weight: 800; color: var(--muted-soft); margin: 16px 0 8px; }
+  #squadBench { padding: 10px 6px; border: 1px dashed var(--border); border-radius: 10px; }
+  .metric-val .of { font-size: 0.78rem; color: var(--muted); font-weight: 700; }
+  .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td, tr.clickable:focus td { background: rgba(255, 255, 255, 0.05); }
+  .more-list { display: flex; flex-direction: column; gap: 8px; }
+  .more-list .btn { justify-content: flex-start; width: 100%; padding: 12px 14px; }
+  #playerDetail .metric-card { padding: 10px 12px; }
+  .detail-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }
+  @media (max-width: 980px) {
+    .nav-links { display: none; }
+    .topbar { padding-top: env(safe-area-inset-top); }
+    .mobile-tabs {
+      display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 45; margin: 0; gap: 6px; overflow-x: visible;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+      background: rgba(22, 1, 25, 0.95); backdrop-filter: blur(16px);
+      border-top: 1px solid rgba(0, 255, 135, 0.32);
+    }
+    .m-tab { flex: 1; text-align: center; padding: 10px 4px; font-size: 0.76rem; border-radius: 10px; }
+    .container { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  }
+  @media (min-width: 981px) { .nav-link { padding: 7px 9px; font-size: 0.84rem; } }
 </style>
 </head>
 <body>
@@ -1382,9 +1610,13 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <nav class="nav-links">
       <button class="nav-link active" data-view="hub" onclick="switchView('hub')">Hub</button>
+      <button class="nav-link" data-view="squad" onclick="switchView('squad')">Squad</button>
+      <button class="nav-link" data-view="captains" onclick="switchView('captains')">Captains</button>
+      <button class="nav-link" data-view="prices" onclick="switchView('prices')">Prices</button>
+      <button class="nav-link" data-view="players" onclick="switchView('players')">Players</button>
+      <button class="nav-link" data-view="scout" onclick="switchView('scout')">Scout</button>
       <button class="nav-link" data-view="myteam" onclick="switchView('myteam')">My Team</button>
-      <button class="nav-link" data-view="fixtures" onclick="switchView('fixtures')">Fixtures &amp; News</button>
-      <button class="nav-link" onclick="scrollToHowItWorks()">How It Works</button>
+      <button class="nav-link" data-view="fixtures" onclick="switchView('fixtures')">Fixtures</button>
     </nav>
 
     <div class="nav-actions" id="navActions">
@@ -1432,20 +1664,26 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="mobile-tabs">
     <button class="m-tab active" data-view="hub" onclick="switchView('hub')">Hub</button>
+    <button class="m-tab" data-view="squad" onclick="switchView('squad')">Squad</button>
+    <button class="m-tab" data-view="players" onclick="switchView('players')">Players</button>
     <button class="m-tab" data-view="myteam" onclick="switchView('myteam')">My Team</button>
-    <button class="m-tab" data-view="fixtures" onclick="switchView('fixtures')">Fixtures</button>
-    <button class="m-tab" onclick="scrollToHowItWorks()">Guide</button>
+    <button class="m-tab" onclick="openMore()">More</button>
   </div>
 
   <div class="load-status" id="loadStatus" role="status" aria-live="polite"></div>
 
   <!-- HUB VIEW -->
   <div id="view-hub" class="view-section active">
+    <div class="card briefing">
+      <div class="sec-kicker">Gameweek <span id="briefGw">--</span> briefing</div>
+      <p id="briefingText" class="briefing-text">Loading this week’s briefing…</p>
+    </div>
+
     <div class="sec-kicker">Optimize</div>
     <div class="sec-header">
       <div>
         <h2>Best possible squad &amp; captaincy</h2>
-        <div class="sec-sub">Highest-xPts 1-4-4-2 lineup built from official FPL fixtures, form, and availability.</div>
+        <div class="sec-sub">The highest-xPts 15-man squad that fits a £100m budget, with at most 3 players per club.</div>
       </div>
       <span class="pill pro" id="proBadge">PREVIEW MODE</span>
     </div>
@@ -1455,21 +1693,22 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="card-top">
           <div>
             <div class="card-title">GW Optimal Best XI</div>
-            <div class="card-desc">Formation view · Max 3 players per Premier League club</div>
+            <div class="card-desc" id="squadMeta">Budget-aware formation view</div>
           </div>
-          <span class="pill">1-4-4-2</span>
+          <span class="pill" id="formationPill">--</span>
         </div>
         <div class="pitch-wrap" id="bestXiPitch"></div>
         <div class="lock-banner" id="lockBanner">
           <div>
             <strong>Full Best XI &amp; Captaincy Locked</strong>
-            <div style="font-size:0.82rem;color:var(--muted);">Pay KES <span id="bannerPrice">20</span> via M-Pesa—or verify a phone number that already paid for this GW.</div>
+            <div style="font-size:0.82rem;color:var(--muted);">Pay KES <span id="bannerPrice">20</span> via M-Pesa, or verify a phone number that already paid for this GW.</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn" onclick="openRestoreModal()">Paid Number</button>
             <button class="btn btn-primary" onclick="openPayModal()">Unlock Now</button>
           </div>
         </div>
+        <div style="margin-top:12px;"><button class="btn" onclick="switchView('squad')">See the full 15-man squad &amp; bench →</button></div>
       </div>
 
       <div class="card">
@@ -1481,14 +1720,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <span class="pill pro">2× XPTS</span>
         </div>
         <div class="cap-list" id="captainSpotlight"></div>
-      </div>
-    </div>
-
-    <div class="sec-kicker">Discover</div>
-    <div class="sec-header">
-      <div>
-        <h2>Top xPts &amp; Differentials</h2>
-        <div class="sec-sub">High expected points and under-8% owned rank climbers for the upcoming deadline.</div>
+        <div style="margin-top:12px;"><button class="btn" onclick="switchView('captains')">All captain picks →</button></div>
       </div>
     </div>
 
@@ -1507,50 +1739,140 @@ HTML_PAGE = """<!DOCTYPE html>
             <tbody id="publicTopBody"></tbody>
           </table>
         </div>
+        <div style="margin-top:12px;"><button class="btn" onclick="switchView('players')">Explore all players →</button></div>
       </div>
 
       <div class="card">
         <div class="card-top">
           <div>
-            <div class="card-title">Differentials (&lt; 8% owned)</div>
-            <div class="card-desc">High-xPts, low-ownership picks to separate from your mini-league</div>
+            <div class="card-title">Price Watch</div>
+            <div class="card-desc">Players under the most rise or fall pressure</div>
           </div>
-          <span class="pill pro">SCOUT</span>
+          <span class="pill">ESTIMATE</span>
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Player</th><th>Own%</th><th>Fixture</th><th>xPts</th></tr></thead>
-            <tbody id="differentialsBody"></tbody>
+            <thead><tr><th>Player</th><th>Price</th><th>Pressure</th><th>Call</th></tr></thead>
+            <tbody id="priceWatchBody"></tbody>
           </table>
         </div>
+        <div style="margin-top:12px;"><button class="btn" onclick="switchView('prices')">Full price watch →</button></div>
       </div>
     </div>
 
+    <div id="accuracySection">
+      <div class="sec-kicker">Track record</div>
+      <div class="sec-header">
+        <div>
+          <h2>Captain pick accuracy</h2>
+          <div class="sec-sub">Our top captain pick each Gameweek and how it actually scored, good weeks and bad.</div>
+        </div>
+        <span class="pill">PUBLIC</span>
+      </div>
+      <div class="card" style="margin-bottom:30px;">
+        <div class="acc-summary" id="accSummary"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>GW</th><th>Captain pick</th><th>Predicted</th><th>Scored</th><th>6+ pts</th></tr></thead>
+            <tbody id="accBody"></tbody>
+          </table>
+        </div>
+        <div class="note">Picks refresh until the deadline, then lock. Points are filled in once FPL finalises the Gameweek. “Scored” is the player’s raw points (before the 2× armband).</div>
+      </div>
+    </div>
+
+    <div class="sec-kicker">Tools</div>
+    <div class="sec-header"><div><h2>Explore every angle</h2></div></div>
+    <div class="tool-grid">
+      <button class="tool-tile" onclick="switchView('squad')"><strong>Best Squad</strong><span>15 players, bench and formation under £100m</span></button>
+      <button class="tool-tile" onclick="switchView('captains')"><strong>Captain Picks</strong><span>Armband candidates with a 5-GW fixture outlook</span></button>
+      <button class="tool-tile" onclick="switchView('prices')"><strong>Price Watch</strong><span>Rises, falls, and who managers are moving</span></button>
+      <button class="tool-tile" onclick="switchView('players')"><strong>All Players</strong><span>Search, filter and sort every player</span></button>
+      <button class="tool-tile" onclick="switchView('scout')"><strong>Differentials &amp; Value</strong><span>Low-owned picks and best points per £1m</span></button>
+      <button class="tool-tile" onclick="switchView('myteam')"><strong>Rate My Team</strong><span>Squad rating, transfer and chip advice</span></button>
+    </div>
+  </div>
+
+  <!-- SQUAD VIEW -->
+  <div id="view-squad" class="view-section">
+    <div class="sec-kicker">Optimize</div>
+    <div class="sec-header">
+      <div>
+        <h2>Best possible squad</h2>
+        <div class="sec-sub">15 players under £100m: 2 goalkeepers, 5 defenders, 5 midfielders, 3 forwards, at most 3 per club. Players under a 75% chance of playing are left out.</div>
+      </div>
+      <span class="pill pro" id="squadBadge">PREVIEW MODE</span>
+    </div>
+    <div class="ribbon" id="squadStats"></div>
+    <div class="card">
+      <div class="pitch-wrap" id="squadPitch"></div>
+      <div class="bench-title">Bench, in substitution order</div>
+      <div class="pitch-row" id="squadBench"></div>
+      <div class="note">xPts shown are for the next Gameweek only.</div>
+      <div class="lock-banner">
+          <div>
+            <strong>Full Best Squad &amp; Captaincy Locked</strong>
+            <div style="font-size:0.82rem;color:var(--muted);">Pay KES <span class="priceFill">20</span> via M-Pesa, or verify a phone number that already paid for this GW.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" onclick="openRestoreModal()">Paid Number</button>
+            <button class="btn btn-primary" onclick="openPayModal()">Unlock Now</button>
+          </div>
+        </div>
+    </div>
+  </div>
+
+  <!-- CAPTAINS VIEW -->
+  <div id="view-captains" class="view-section">
+    <div class="sec-kicker">Captaincy</div>
+    <div class="sec-header">
+      <div>
+        <h2>Captain picks</h2>
+        <div class="sec-sub">Top armband candidates (2× points). The coloured chips show the next 5 fixtures by difficulty; * marks an away game.</div>
+      </div>
+      <span class="pill pro">PRO FEATURE</span>
+    </div>
+    <div class="card">
+      <div class="cap-list" id="captainFull"></div>
+      <div class="lock-banner">
+          <div>
+            <strong>Full Best Squad &amp; Captaincy Locked</strong>
+            <div style="font-size:0.82rem;color:var(--muted);">Pay KES <span class="priceFill">20</span> via M-Pesa, or verify a phone number that already paid for this GW.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" onclick="openRestoreModal()">Paid Number</button>
+            <button class="btn btn-primary" onclick="openPayModal()">Unlock Now</button>
+          </div>
+        </div>
+      <div style="margin-top:12px;"><button class="btn" onclick="goAccuracy()">See how past picks scored →</button></div>
+    </div>
+  </div>
+
+  <!-- PRICES VIEW -->
+  <div id="view-prices" class="view-section">
     <div class="sec-kicker">Track</div>
     <div class="sec-header">
       <div>
-        <h2>Value, Transfers &amp; Price Movers</h2>
-        <div class="sec-sub">Points-per-million gems, biggest Gameweek transfers in, and price changes.</div>
+        <h2>Price watch &amp; transfers</h2>
+        <div class="sec-sub">Act before a price change locks in, and see who managers are piling into or bailing on.</div>
       </div>
     </div>
-
-    <div class="two-col">
-      <div class="card">
-        <div class="card-top">
-          <div>
-            <div class="card-title">Best Value (xPts per £1m)</div>
-            <div class="card-desc">Budget picks returning the most xPts for their price</div>
-          </div>
-          <span class="pill">VALUE</span>
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-top">
+        <div>
+          <div class="card-title">Price Watch</div>
+          <div class="card-desc">Estimated from net transfers vs ownership. FPL’s real price algorithm is private, so treat this as a guide.</div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Player</th><th>Price</th><th>xPts</th><th>xPts/£m</th></tr></thead>
-            <tbody id="valueBody"></tbody>
-          </table>
-        </div>
+        <span class="pill">ESTIMATE</span>
       </div>
-
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Player</th><th>Price</th><th>Pressure</th><th>Call</th></tr></thead>
+          <tbody id="priceWatchFull"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="two-col">
       <div class="card">
         <div class="card-top">
           <div>
@@ -1566,9 +1888,6 @@ HTML_PAGE = """<!DOCTYPE html>
           </table>
         </div>
       </div>
-    </div>
-
-    <div class="two-col">
       <div class="card">
         <div class="card-top">
           <div>
@@ -1584,26 +1903,8 @@ HTML_PAGE = """<!DOCTYPE html>
           </table>
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-top">
-          <div>
-            <div class="card-title">Price Watch</div>
-            <div class="card-desc">Players under the most rise or fall pressure from transfers</div>
-          </div>
-          <span class="pill">ESTIMATE</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Player</th><th>Price</th><th>Pressure</th><th>Call</th></tr></thead>
-            <tbody id="priceWatchBody"></tbody>
-          </table>
-        </div>
-        <div class="note">Estimated from net transfers vs ownership. FPL’s real price algorithm is private, so treat this as a guide.</div>
-      </div>
     </div>
-
-    <div class="card" style="margin-bottom:32px;">
+    <div class="card" style="margin-bottom:30px;">
       <div class="card-top">
         <div>
           <div class="card-title">Price Changes This Gameweek</div>
@@ -1618,26 +1919,89 @@ HTML_PAGE = """<!DOCTYPE html>
         </table>
       </div>
     </div>
+  </div>
 
-    <div class="sec-kicker">Track record</div>
+  <!-- SCOUT VIEW -->
+  <div id="view-scout" class="view-section">
+    <div class="sec-kicker">Discover</div>
     <div class="sec-header">
       <div>
-        <h2>Captain pick accuracy</h2>
-        <div class="sec-sub">Our top captain pick each Gameweek and how it actually scored—good weeks and bad.</div>
+        <h2>Differentials &amp; best value</h2>
+        <div class="sec-sub">Low-ownership picks to separate from your mini-league, and the most points per £1m.</div>
       </div>
-      <span class="pill">PUBLIC</span>
     </div>
-    <div class="card" style="margin-bottom:32px;">
-      <div class="acc-summary" id="accSummary"></div>
+    <div class="two-col">
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Differentials (&lt; 8% owned)</div>
+            <div class="card-desc">High xPts, low ownership</div>
+          </div>
+          <span class="pill pro">SCOUT</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Own%</th><th>Fixture</th><th>xPts</th></tr></thead>
+            <tbody id="differentialsBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-top">
+          <div>
+            <div class="card-title">Best Value (xPts per £1m)</div>
+            <div class="card-desc">Budget picks returning the most xPts for their price</div>
+          </div>
+          <span class="pill">VALUE</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Player</th><th>Price</th><th>xPts</th><th>xPts/£m</th></tr></thead>
+            <tbody id="valueBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PLAYERS VIEW -->
+  <div id="view-players" class="view-section">
+    <div class="sec-kicker">Explore</div>
+    <div class="sec-header">
+      <div>
+        <h2>All players</h2>
+        <div class="sec-sub">Search, filter and sort every FPL player. Tap a row for the xPts breakdown and next 5 fixtures.</div>
+      </div>
+      <span class="pill" id="plBadge">TOP 15 FREE</span>
+    </div>
+    <div class="card">
+      <div class="filters">
+        <input class="input" id="plSearch" type="search" placeholder="Search player or club" oninput="plRender(true)" />
+        <select class="input" id="plPos" onchange="plRender(true)">
+          <option value="">All positions</option><option value="GKP">Goalkeepers</option><option value="DEF">Defenders</option><option value="MID">Midfielders</option><option value="FWD">Forwards</option>
+        </select>
+        <select class="input" id="plTeam" onchange="plRender(true)"><option value="">All clubs</option></select>
+        <select class="input" id="plMaxPrice" onchange="plRender(true)">
+          <option value="">Any price</option><option value="5">Up to £5.0m</option><option value="6">Up to £6.0m</option><option value="7">Up to £7.0m</option><option value="8">Up to £8.0m</option><option value="10">Up to £10.0m</option>
+        </select>
+        <select class="input" id="plSort" onchange="plRender(true)">
+          <option value="xpts">Sort: xPts</option><option value="price">Sort: price</option><option value="selected_by">Sort: ownership</option><option value="form">Sort: form</option><option value="value_ratio">Sort: value</option><option value="net_transfers">Sort: net transfers</option>
+        </select>
+      </div>
+      <div class="note" id="plCount" style="margin:0 0 8px;"></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>GW</th><th>Captain pick</th><th>Predicted</th><th>Scored</th><th>6+ pts</th></tr></thead>
-          <tbody id="accBody"></tbody>
+          <thead><tr><th>Player</th><th>Pos</th><th>Price</th><th>Own%</th><th>Form</th><th>Next</th><th>xPts</th></tr></thead>
+          <tbody id="playersBody"></tbody>
         </table>
       </div>
-      <div class="note">Picks refresh until the deadline, then lock. Points are filled in once FPL finalises the Gameweek. “Scored” is the player’s raw points (before the 2× armband).</div>
+      <div style="text-align:center;margin-top:12px;"><button class="btn" id="plMore" onclick="plMore()" style="display:none;">Show more</button></div>
+      <div class="note" id="plNote" style="display:none;">Full xPts for every player is part of Pro. Price, ownership, form and fixtures are always free.</div>
     </div>
+  </div>
 
+  <!-- GUIDE VIEW -->
+  <div id="view-guide" class="view-section">
     <!-- HOW CHIPPED WORKS SECTION -->
     <div id="howItWorksSection">
       <div class="sec-kicker">Getting Started</div>
@@ -1673,7 +2037,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="card-title">Unlocking Pro (KES <span id="guideUnlockPrice">20</span> / GW)</div>
           <div class="card-desc">Predicted XI + FPL Squad &amp; Chip Advisor</div>
           <ul class="guide-list">
-            <li><strong>Full 1-4-4-2 Best XI:</strong> Unlocks all 11 projected starters plus Captain (C) and Vice-Captain (VC) picks.</li>
+            <li><strong>Full Best Squad:</strong> Unlocks all 15 players, the bench order, plus Captain (C) and Vice-Captain (VC) picks.</li>
             <li><strong>Rate My Team &amp; Chip Advisor:</strong> Enter your FPL Team ID to check squad rating, transfers, and live Wildcard, Free Hit, Bench Boost &amp; Triple Captain timing.</li>
             <li><strong>Easy Restore:</strong> Paid already for this Gameweek? Tap <strong>Paid Number</strong> anytime to restore access.</li>
           </ul>
@@ -1694,10 +2058,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="sec-header" style="margin-top:6px;"><div><h2>Common questions</h2></div></div>
       <div class="faq">
         <details><summary>What does xPts mean?</summary><p>Expected points for the next Gameweek. We blend FPL’s own expected points (65%) with recent form (35%), boost easier fixtures and trim tougher ones, then multiply by the player’s chance of playing. A blank Gameweek is 0.</p></details>
-        <details><summary>How is the Best XI picked?</summary><p>It is the highest-xPts 1-4-4-2 with at most 3 players per club, skipping anyone below a 50% chance of playing. The captain is the top xPts player. It ignores price, so use it as the ideal XI rather than a squad you can afford.</p></details>
+        <details><summary>How is the Best Squad picked?</summary><p>An optimiser picks the 15 players with the highest total xPts that fit a £100m budget: 2 goalkeepers, 5 defenders, 5 midfielders, 3 forwards and at most 3 per club. Anyone below a 75% chance of playing is left out. The best XI and formation come from that squad, and the captain is its top xPts player.</p></details>
         <details><summary>How accurate is the Price Watch?</summary><p>It is an estimate from net transfers relative to ownership. FPL does not publish its price algorithm, so a high pressure score means a move is more likely, not guaranteed.</p></details>
         <details><summary>I paid already. How do I get access back?</summary><p>Tap <strong>Paid Number</strong> and enter the phone number you paid with. Your pass covers the current Gameweek on any device.</p></details>
-        <details><summary>Is paying safe?</summary><p>Payments run through Paystack. You approve an M-Pesa prompt on your own phone and Chipped never sees your PIN.</p></details>
+        <details><summary>Is paying safe?</summary><p>You approve an M-Pesa prompt on your own phone with your own PIN. Chipped never sees or stores your PIN.</p></details>
         <details><summary>How do you track accuracy?</summary><p>Each Gameweek we log the top captain pick before the deadline, then record the points it scored after FPL finalises the results. The table above shows every settled week.</p></details>
         <details><summary>Does Chipped work on my phone?</summary><p>Yes. The layout adapts to phones and desktops, and on a phone the main sections sit in a bar at the bottom of the screen.</p></details>
       </div>
@@ -1777,6 +2141,35 @@ HTML_PAGE = """<!DOCTYPE html>
   </footer>
 </main>
 
+<!-- PLAYER MODAL -->
+<div class="modal-backdrop" id="playerModal">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong id="playerTitle" style="font-size:1.1rem;"></strong>
+      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
+    </div>
+    <div id="playerDetail"></div>
+  </div>
+</div>
+
+<!-- MORE MODAL (mobile menu) -->
+<div class="modal-backdrop" id="moreModal">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong style="font-size:1.1rem;">More</strong>
+      <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
+    </div>
+    <div class="more-list">
+      <button class="btn" onclick="closeModals();switchView('captains')">Captain Picks</button>
+      <button class="btn" onclick="closeModals();switchView('prices')">Price Watch &amp; Transfers</button>
+      <button class="btn" onclick="closeModals();switchView('scout')">Differentials &amp; Value</button>
+      <button class="btn" onclick="closeModals();switchView('fixtures')">Fixtures &amp; News</button>
+      <button class="btn" onclick="closeModals();switchView('guide')">How It Works</button>
+      <button class="btn" onclick="closeModals();openRestoreModal()">Paid Number</button>
+    </div>
+  </div>
+</div>
+
 <!-- PAY MODAL -->
 <div class="modal-backdrop" id="payModal">
   <div class="modal">
@@ -1788,7 +2181,7 @@ HTML_PAGE = """<!DOCTYPE html>
       One-time Gameweek pass for <strong>KES <span id="modalPrice">20</span></strong> via M-Pesa STK Push:
     </p>
     <ul class="perks-list">
-      <li>✓ Full 1-4-4-2 Optimal Best XI + Captain &amp; Vice-Captain picks</li>
+      <li>✓ Full budget-aware Best Squad (15 players + bench) with Captain &amp; Vice-Captain</li>
       <li>✓ Rate My Team score vs. Optimal Squad + Transfer &amp; 4-Chip Advisor</li>
       <li>✓ Full Low-Ownership (&lt;8%) Differentials list</li>
       <li>✓ Captain picks with a 5-Gameweek fixture outlook</li>
@@ -1810,7 +2203,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <button class="btn btn-ghost" style="padding:4px 10px;" onclick="closeModals()">✕</button>
     </div>
     <p style="font-size:0.88rem;color:var(--muted);margin-bottom:14px;">
-      Already paid for this Gameweek on Paystack? Enter the phone number you paid with to restore Pro access.
+      Already paid for this Gameweek? Enter the phone number you paid with to restore Pro access.
     </p>
     <div class="field">
       <label>Paid Phone Number</label>
@@ -1845,7 +2238,7 @@ async function fetchJSON(url, tries) {
 
 function paintSkeletons() {
   const rows = n => Array.from({ length: n }, () => `<tr><td colspan="6"><span class="skel"></span></td></tr>`).join("");
-  ["publicTopBody", "differentialsBody", "valueBody", "trendingBody", "trendingOutBody", "priceWatchBody", "priceMoversBody", "fixturesBody", "injuriesBody", "accBody"]
+  ["publicTopBody", "differentialsBody", "valueBody", "trendingBody", "trendingOutBody", "priceWatchBody", "priceWatchFull", "priceMoversBody", "fixturesBody", "injuriesBody", "accBody"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = rows(3); });
   const pitch = document.getElementById("bestXiPitch");
   if (pitch) pitch.innerHTML = `<div class="pitch-row"><div class="skel-card"></div></div><div class="pitch-row"><div class="skel-card"></div><div class="skel-card"></div><div class="skel-card"></div><div class="skel-card"></div></div>`;
@@ -1865,8 +2258,11 @@ function outlookChips(list) {
 }
 
 function closeModals() {
-  document.getElementById("payModal").classList.remove("open");
-  document.getElementById("restoreModal").classList.remove("open");
+  document.querySelectorAll(".modal-backdrop").forEach(m => m.classList.remove("open"));
+}
+
+function openMore() {
+  document.getElementById("moreModal").classList.add("open");
 }
 
 function openPayModal() {
@@ -1883,25 +2279,36 @@ function openRestoreModal() {
   document.getElementById("restoreModal").classList.add("open");
 }
 
-function switchView(viewName) {
+const VIEWS = ["hub", "squad", "captains", "prices", "players", "scout", "myteam", "fixtures", "guide"];
+let CURRENT_VIEW = "hub";
+let PL = null;
+let PL_SHOWN = 40;
+const FDR_MULT = { 1: 1.18, 2: 1.09, 3: 1.0, 4: 0.91, 5: 0.82 };
+
+function showView(name) {
+  if (!VIEWS.includes(name)) name = "hub";
+  CURRENT_VIEW = name;
   document.querySelectorAll(".view-section").forEach(v => v.classList.remove("active"));
-  document.getElementById("view-" + viewName).classList.add("active");
+  document.getElementById("view-" + name).classList.add("active");
   document.querySelectorAll("[data-view]").forEach(btn => {
-    btn.classList.toggle("active", btn.getAttribute("data-view") === viewName);
+    btn.classList.toggle("active", btn.getAttribute("data-view") === name);
   });
   window.scrollTo({ top: 0, behavior: "smooth" });
+  if (name === "players" && !PL) loadPlayers();
 }
 
-function scrollToHowItWorks() {
-  const hubVisible = document.getElementById("view-hub").classList.contains("active");
-  if (!hubVisible) {
-    switchView("hub");
-    setTimeout(() => {
-      document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" });
-    }, 80);
-    return;
-  }
-  document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" });
+function switchView(name) {
+  if (location.hash.slice(1) === name) showView(name);
+  else location.hash = name;
+}
+
+window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
+
+function scrollToHowItWorks() { switchView("guide"); }
+
+function goAccuracy() {
+  switchView("hub");
+  setTimeout(() => document.getElementById("accuracySection")?.scrollIntoView({ behavior: "smooth" }), 150);
 }
 
 async function initiatePayment() {
@@ -1949,7 +2356,7 @@ async function restoreWithPhone() {
   const phone = document.getElementById("restorePhone").value.trim();
   const msg = document.getElementById("restoreMsg");
   msg.className = "msg";
-  msg.textContent = "Checking Paystack for this Gameweek...";
+  msg.textContent = "Checking your payment for this Gameweek...";
 
   const res = await fetch("/api/pay/restore-phone", {
     method: "POST",
@@ -2045,7 +2452,14 @@ async function loadDashboard() {
   }
 
   document.getElementById("proBadge").textContent = DASH.is_pro ? "PRO UNLOCKED" : "PREVIEW MODE";
-  document.getElementById("lockBanner").style.display = DASH.is_pro ? "none" : "flex";
+  document.querySelectorAll(".lock-banner").forEach(el => { el.style.display = DASH.is_pro ? "none" : "flex"; });
+  document.querySelectorAll(".priceFill").forEach(el => { el.textContent = DASH.price_kes; });
+  document.getElementById("briefGw").textContent = DASH.gw;
+  document.getElementById("briefingText").textContent = DASH.briefing || "";
+  if (DASH.squad) {
+    document.getElementById("formationPill").textContent = DASH.squad.formation;
+    document.getElementById("squadMeta").textContent = `£${DASH.squad.cost.toFixed(1)}m of £${DASH.squad.budget.toFixed(1)}m · Max 3 per club`;
+  }
 
   const xi = DASH.best_xi.xi || [];
   const rows = ["GKP", "DEF", "MID", "FWD"].map(pos => {
@@ -2055,22 +2469,9 @@ async function loadDashboard() {
   document.getElementById("bestXiPitch").innerHTML = rows.join("");
 
   const capCandidates = DASH.captain_options || [];
-  document.getElementById("captainSpotlight").innerHTML = capCandidates.map((p, i) => `
-    <div class="cap-item ${p.locked ? "locked" : ""}">
-      <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
-        <div class="cap-rank">#${i + 1}</div>
-        <div class="cap-main">
-          <div style="font-weight:800;font-size:0.92rem;">${esc(p.name)} <span style="color:var(--muted);font-size:0.76rem;">(${esc(p.team)})</span></div>
-          <div style="font-size:0.76rem;color:var(--muted);">${esc(p.opp)} · FDR ${p.fdr}</div>
-          ${p.locked ? "" : `<div class="outlook">${outlookChips(p.next5)}</div>`}
-        </div>
-      </div>
-      <div style="text-align:right;" class="num">
-        <div style="font-weight:900;color:var(--fpl-mint);font-size:0.94rem;">${(p.xpts * 2).toFixed(1)} pts</div>
-        <div style="font-size:0.7rem;color:var(--muted);">2× Captain</div>
-      </div>
-    </div>
-  `).join("");
+  document.getElementById("captainSpotlight").innerHTML = capCandidates.slice(0, 3).map(capItemHTML).join("");
+  document.getElementById("captainFull").innerHTML = capCandidates.map(capItemHTML).join("");
+  renderSquadPage();
 
   document.getElementById("publicTopBody").innerHTML = DASH.public_top.map(p => `
     <tr>
@@ -2119,20 +2520,11 @@ async function loadDashboard() {
     </tr>
   `).join("");
 
-  document.getElementById("priceWatchBody").innerHTML = (DASH.price_watch || []).length
-    ? DASH.price_watch.map(p => {
-        const up = p.pressure > 0;
-        const mag = Math.abs(p.pressure);
-        const conf = mag >= 85 ? "Very likely" : mag >= 60 ? "Likely" : "Possible";
-        return `
-        <tr>
-          <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
-          <td class="num">£${p.price.toFixed(1)}m</td>
-          <td><span class="pressure num">${mag}%<span class="pbar"><i style="width:${mag}%;background:${up ? "var(--fpl-mint)" : "var(--fpl-pink)"};"></i></span></span></td>
-          <td><span class="pill ${up ? "rise" : "fall"}">${conf} ${up ? "rise" : "fall"}</span></td>
-        </tr>`;
-      }).join("")
-    : `<tr><td colspan="4" style="color:var(--muted);">No strong price pressure right now.</td></tr>`;
+  const pw = DASH.price_watch || [];
+  const pwUp = pw.filter(p => p.pressure > 0);
+  const pwDown = pw.filter(p => p.pressure < 0);
+  document.getElementById("priceWatchBody").innerHTML = priceWatchRowsHTML([...pwUp.slice(0, 3), ...pwDown.slice(0, 3)]);
+  document.getElementById("priceWatchFull").innerHTML = priceWatchRowsHTML([...pwUp, ...pwDown]);
 
   document.getElementById("priceMoversBody").innerHTML = (DASH.price_movers && DASH.price_movers.length)
     ? DASH.price_movers.map(p => `
@@ -2170,6 +2562,161 @@ async function loadDashboard() {
   if (DASH.support.whatsapp) links.push(`<a href="https://wa.me/${DASH.support.whatsapp}" target="_blank">WhatsApp Support</a>`);
   if (DASH.support.x_url) links.push(`<a href="${DASH.support.x_url}" target="_blank">X / Updates</a>`);
   document.getElementById("footerLinks").innerHTML = links.join(" · ");
+
+  PL = null;
+  if (CURRENT_VIEW === "players") loadPlayers();
+}
+
+function capItemHTML(p, i) {
+  return `
+    <div class="cap-item ${p.locked ? "locked" : ""}">
+      <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+        <div class="cap-rank">#${i + 1}</div>
+        <div class="cap-main">
+          <div style="font-weight:800;font-size:0.92rem;">${esc(p.name)} <span style="color:var(--muted);font-size:0.76rem;">(${esc(p.team)})</span></div>
+          <div style="font-size:0.76rem;color:var(--muted);">${esc(p.opp)} · FDR ${p.fdr}</div>
+          ${p.locked ? "" : `<div class="outlook">${outlookChips(p.next5)}</div>`}
+        </div>
+      </div>
+      <div style="text-align:right;" class="num">
+        <div style="font-weight:900;color:var(--fpl-mint);font-size:0.94rem;">${(p.xpts * 2).toFixed(1)} pts</div>
+        <div style="font-size:0.7rem;color:var(--muted);">2× Captain</div>
+      </div>
+    </div>`;
+}
+
+function priceWatchRowsHTML(list) {
+  if (!list.length) return `<tr><td colspan="4" style="color:var(--muted);">No strong price pressure right now.</td></tr>`;
+  return list.map(p => {
+    const up = p.pressure > 0;
+    const mag = Math.abs(p.pressure);
+    const conf = mag >= 85 ? "Very likely" : mag >= 60 ? "Likely" : "Possible";
+    return `
+      <tr>
+        <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
+        <td class="num">£${p.price.toFixed(1)}m</td>
+        <td><span class="pressure num">${mag}%<span class="pbar"><i style="width:${mag}%;background:${up ? "var(--fpl-mint)" : "var(--fpl-pink)"};"></i></span></span></td>
+        <td><span class="pill ${up ? "rise" : "fall"}">${conf} ${up ? "rise" : "fall"}</span></td>
+      </tr>`;
+  }).join("");
+}
+
+function pitchHTML(xi, capId, viceId) {
+  return ["GKP", "DEF", "MID", "FWD"].map(pos =>
+    `<div class="pitch-row">${xi.filter(p => p.pos === pos).map(p => renderJerseyCard(p, capId, viceId)).join("")}</div>`
+  ).join("");
+}
+
+function renderSquadPage() {
+  const sq = DASH.squad;
+  const pitch = document.getElementById("squadPitch");
+  const bench = document.getElementById("squadBench");
+  const stats = document.getElementById("squadStats");
+  document.getElementById("squadBadge").textContent = DASH.is_pro ? "PRO UNLOCKED" : "PREVIEW MODE";
+  if (!sq) {
+    stats.innerHTML = "";
+    bench.innerHTML = "";
+    pitch.innerHTML = `<div style="color:var(--muted);padding:12px;">The squad optimiser is warming up. Try again in a minute.</div>`;
+    return;
+  }
+  const m = (label, val, mint) => `<div class="metric-card"><div class="metric-label">${label}</div><div class="metric-val ${mint ? "mint " : ""}num">${val}</div></div>`;
+  stats.innerHTML =
+    m("Cost", `£${sq.cost.toFixed(1)}m <span class="of">of £${sq.budget.toFixed(1)}m</span>`) +
+    m("XI xPts (with captain)", sq.xi_xpts, true) +
+    m("Squad xPts (15)", sq.squad_xpts, true) +
+    m("Formation", sq.formation);
+  pitch.innerHTML = pitchHTML(sq.xi, DASH.best_xi.captain_id, DASH.best_xi.vice_id);
+  bench.innerHTML = sq.bench.map(p => renderJerseyCard(p, null, null)).join("");
+}
+
+async function loadPlayers() {
+  const body = document.getElementById("playersBody");
+  body.innerHTML = Array.from({ length: 6 }, () => `<tr><td colspan="7"><span class="skel"></span></td></tr>`).join("");
+  const params = new URLSearchParams();
+  if (REF_ID) params.set("ref_id", REF_ID);
+  if (PHONE) params.set("phone", PHONE);
+  const qs = params.toString();
+  try {
+    PL = await fetchJSON(qs ? `/api/players?${qs}` : "/api/players", 4);
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="7" style="color:var(--muted);">Couldn’t load players. Check your connection and reopen this page.</td></tr>`;
+    return;
+  }
+  const sel = document.getElementById("plTeam");
+  if (sel.options.length <= 1) PL.teams.forEach(t => sel.add(new Option(t.name, t.id)));
+  document.getElementById("plBadge").textContent = PL.is_pro ? "PRO UNLOCKED" : `TOP ${PL.free_rows} FREE`;
+  document.getElementById("plNote").style.display = PL.is_pro ? "none" : "block";
+  plRender(true);
+}
+
+function plMore() { PL_SHOWN += 40; plRender(false); }
+
+function plRender(reset) {
+  if (!PL) return;
+  if (reset) PL_SHOWN = 40;
+  const q = document.getElementById("plSearch").value.trim().toLowerCase();
+  const pos = document.getElementById("plPos").value;
+  const team = document.getElementById("plTeam").value;
+  const maxP = parseFloat(document.getElementById("plMaxPrice").value) || 999;
+  const sort = document.getElementById("plSort").value;
+  const rows = PL.players.filter(p =>
+    (!q || p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q)) &&
+    (!pos || p.pos === pos) && (!team || String(p.team_id) === team) && p.price <= maxP);
+  rows.sort((a, b) => {
+    const x = a[sort], y = b[sort];
+    if (x == null && y == null) return 0;
+    if (x == null) return 1;
+    if (y == null) return -1;
+    return y - x;
+  });
+  document.getElementById("plCount").textContent = `${rows.length} players`;
+  document.getElementById("playersBody").innerHTML = rows.length
+    ? rows.slice(0, PL_SHOWN).map(p => `
+      <tr class="clickable" tabindex="0" onclick="openPlayer(${p.id})" onkeydown="if(event.key==='Enter')openPlayer(${p.id})">
+        <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
+        <td>${p.pos}</td>
+        <td class="num">£${p.price.toFixed(1)}m</td>
+        <td class="num">${p.selected_by}%</td>
+        <td class="num">${p.form}</td>
+        <td>${esc(p.opp)} <span class="fdr sm fdr-${p.fdr}">${p.fdr}</span></td>
+        <td class="num">${p.xpts == null ? `<span class="pill pro">Pro</span>` : `<strong>${p.xpts}</strong>`}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="7" style="color:var(--muted);">No players match those filters.</td></tr>`;
+  document.getElementById("plMore").style.display = rows.length > PL_SHOWN ? "inline-flex" : "none";
+}
+
+function openPlayer(id) {
+  const p = PL && PL.players.find(x => x.id === id);
+  if (!p) return;
+  document.getElementById("playerTitle").textContent = `${p.name} · ${p.team}`;
+  const stat = (l, v) => `<div class="metric-card"><div class="metric-label">${l}</div><div class="metric-val num" style="font-size:1.05rem;">${v}</div></div>`;
+  let breakdown;
+  if (p.xpts == null) {
+    breakdown = `<div class="lock-banner" style="display:flex;"><div><strong>xPts breakdown is Pro</strong><div style="font-size:0.82rem;color:var(--muted);">Unlock this Gameweek to see how every player’s xPts is built.</div></div><button class="btn btn-primary" onclick="closeModals();openPayModal()">Unlock</button></div>`;
+  } else if (p.fixture_count === 0) {
+    breakdown = `<p class="note">Blank Gameweek: no fixture, so xPts is 0.</p>`;
+  } else {
+    const blend = p.ep_next * 0.65 + p.form * 0.35;
+    const mult = FDR_MULT[p.fdr] ?? 1;
+    breakdown = `<ul class="perks-list">
+      <li>FPL expected points <strong>${p.ep_next}</strong> × 65% + form <strong>${p.form}</strong> × 35% = ${blend.toFixed(2)}</li>
+      <li>Fixture ${esc(p.opp)} (FDR ${p.fdr}): × ${mult}</li>
+      <li>Chance of playing: × ${p.chance}%</li>
+      <li><strong>= ${p.xpts} xPts</strong></li></ul>`;
+  }
+  const fx = (PL.fixtures && PL.fixtures[String(p.team_id)]) || [];
+  document.getElementById("playerDetail").innerHTML = `
+    <div class="detail-grid">
+      ${stat("Price", `£${p.price.toFixed(1)}m`)}
+      ${stat("Owned by", `${p.selected_by}%`)}
+      ${stat("xPts (next GW)", p.xpts == null ? "Pro" : p.xpts)}
+      ${stat("Chance of playing", `${p.chance}%`)}
+    </div>
+    ${breakdown}
+    <div class="metric-label" style="margin:10px 0 4px;">Next 5 fixtures</div>
+    <div class="outlook">${fx.length ? outlookChips(fx) : `<span class="note">No fixtures listed.</span>`}</div>
+    ${p.news ? `<p class="note">News: ${esc(p.news)}</p>` : ""}`;
+  document.getElementById("playerModal").classList.add("open");
 }
 
 async function loadAccuracy() {
@@ -2261,6 +2808,7 @@ async function analyzeMyTeam() {
   `;
 }
 
+showView(location.hash.slice(1) || "hub");
 paintSkeletons();
 loadDashboard();
 loadAccuracy();
