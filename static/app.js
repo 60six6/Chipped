@@ -1,774 +1,1015 @@
-let REF_ID = localStorage.getItem("chipped_ref") || "";
-let PHONE = localStorage.getItem("chipped_phone") || "";
-let DASH = null;
-let LAST_TEAM_REPORT = null;
-let TRANSFER_PLAN_MODE = "combined";
-let pollTimer = null;
-
-const PATH_TO_VIEW = {
-  "/": "hub",
-  "/squad": "squad",
-  "/captains": "captains",
-  "/prices": "prices",
-  "/players": "players",
-  "/scout": "scout",
-  "/fixtures": "fixtures",
-  "/my-team": "myteam",
-  "/accuracy": "accuracy",
-  "/changelog": "changelog",
-  "/privacy": "privacy",
-  "/how-it-works": "guide",
+const CLUB_COLORS = {
+  ARS: { primary: "#EF0107", secondary: "#FFFFFF", pattern: "sleeves" },
+  AVL: { primary: "#670E36", secondary: "#95BFE5", pattern: "sleeves" },
+  BOU: { primary: "#DA291C", secondary: "#000000", pattern: "halves" },
+  BRE: { primary: "#E30613", secondary: "#FFFFFF", pattern: "stripes" },
+  BHA: { primary: "#0057B8", secondary: "#FFFFFF", pattern: "stripes" },
+  CHE: { primary: "#034694", secondary: "#FFFFFF", pattern: "solid" },
+  COV: { primary: "#63B1E5", secondary: "#002D62", pattern: "solid" },
+  CRY: { primary: "#1B458F", secondary: "#C4122E", pattern: "stripes" },
+  EVE: { primary: "#003399", secondary: "#FFFFFF", pattern: "solid" },
+  FUL: { primary: "#FFFFFF", secondary: "#000000", pattern: "sleeves" },
+  HUL: { primary: "#F5A12D", secondary: "#111111", pattern: "halves" },
+  IPS: { primary: "#0033A0", secondary: "#FFFFFF", pattern: "solid" },
+  LEE: { primary: "#FFFFFF", secondary: "#1D428A", pattern: "solid" },
+  LIV: { primary: "#C8102E", secondary: "#F6EB61", pattern: "solid" },
+  MCI: { primary: "#6CABDD", secondary: "#FFFFFF", pattern: "solid" },
+  MUN: { primary: "#DA291C", secondary: "#FBE122", pattern: "solid" },
+  NEW: { primary: "#241F20", secondary: "#FFFFFF", pattern: "stripes" },
+  NFO: { primary: "#DD0000", secondary: "#FFFFFF", pattern: "solid" },
+  SUN: { primary: "#EB172B", secondary: "#FFFFFF", pattern: "sleeves" },
+  TOT: { primary: "#FFFFFF", secondary: "#132257", pattern: "solid" },
 };
 
-const VIEW_TO_PATH = {
-  hub: "/",
-  squad: "/squad",
-  captains: "/captains",
-  prices: "/prices",
-  players: "/players",
-  scout: "/scout",
-  fixtures: "/fixtures",
-  myteam: "/my-team",
-  accuracy: "/accuracy",
-  changelog: "/changelog",
-  privacy: "/privacy",
-  guide: "/how-it-works",
-};
-
-function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-// 1. Official 2026/27 Premier League Club Kit Colors & Patterns
-const CLUB_KITS = {
-  ARS: { primary: "#EF0107", secondary: "#FFFFFF", trim: "#063672", pattern: "sleeves" },
-  AVL: { primary: "#670E36", secondary: "#95BFE5", trim: "#FEE505", pattern: "sleeves" },
-  BOU: { primary: "#DA291C", secondary: "#1A1A1A", trim: "#D4AF37", pattern: "stripes" },
-  BRE: { primary: "#E30613", secondary: "#FFFFFF", trim: "#FBB800", pattern: "stripes" },
-  BHA: { primary: "#0057B8", secondary: "#FFFFFF", trim: "#FFCD00", pattern: "stripes" },
-  CHE: { primary: "#034694", secondary: "#034694", trim: "#DBA111", pattern: "solid" },
-  COV: { primary: "#27A9E1", secondary: "#132257", trim: "#FFFFFF", pattern: "stripes" },
-  CRY: { primary: "#1B458F", secondary: "#C4122E", trim: "#A7A5A6", pattern: "sash" },
-  EVE: { primary: "#003399", secondary: "#003399", trim: "#FFFFFF", pattern: "solid" },
-  FUL: { primary: "#FFFFFF", secondary: "#111111", trim: "#CC0000", pattern: "sleeves" },
-  HUL: { primary: "#F5A12D", secondary: "#181818", trim: "#FFFFFF", pattern: "stripes" },
-  IPS: { primary: "#0044A9", secondary: "#0044A9", trim: "#FFFFFF", pattern: "solid" },
-  LEE: { primary: "#FFFFFF", secondary: "#1D428A", trim: "#FFCD00", pattern: "solid" },
-  LIV: { primary: "#C8102E", secondary: "#C8102E", trim: "#F6EB61", pattern: "solid" },
-  MCI: { primary: "#6CABDD", secondary: "#6CABDD", trim: "#1C2C5B", pattern: "solid" },
-  MUN: { primary: "#DA291C", secondary: "#DA291C", trim: "#FBE122", pattern: "solid" },
-  NEW: { primary: "#181818", secondary: "#FFFFFF", trim: "#41B6E6", pattern: "stripes" },
-  NFO: { primary: "#DD0000", secondary: "#DD0000", trim: "#FFFFFF", pattern: "solid" },
-  SUN: { primary: "#EB172B", secondary: "#FFFFFF", trim: "#181818", pattern: "stripes" },
-  TOT: { primary: "#FFFFFF", secondary: "#132257", trim: "#132257", pattern: "solid" },
-};
-
-const GK_KIT = { primary: "#10B981", secondary: "#064E3B", trim: "#FEF08A", pattern: "solid" };
-
-function renderKitSvg(teamShort, isGk = false) {
-  const code = String(teamShort || "").toUpperCase();
-  const kit = isGk
-    ? GK_KIT
-    : CLUB_KITS[code] || { primary: "#7C3AED", secondary: "#00FF87", trim: "#FFFFFF", pattern: "solid" };
-  const uid = `kit_${code}_${isGk ? "gk" : "out"}_${Math.random().toString(36).slice(2, 6)}`;
-
-  let patternDef = "";
-  let torsoFill = kit.primary;
-  const sleeveFill = kit.pattern === "sleeves" ? kit.secondary : kit.primary;
-
-  if (kit.pattern === "stripes") {
-    patternDef = `
-      <pattern id="${uid}" width="8" height="40" patternUnits="userSpaceOnUse">
-        <rect width="4" height="40" fill="${kit.primary}" />
-        <rect x="4" width="4" height="40" fill="${kit.secondary}" />
-      </pattern>`;
-    torsoFill = `url(#${uid})`;
-  } else if (kit.pattern === "sash") {
-    patternDef = `
-      <linearGradient id="${uid}" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${kit.primary}" />
-        <stop offset="42%" stop-color="${kit.primary}" />
-        <stop offset="43%" stop-color="${kit.secondary}" />
-        <stop offset="57%" stop-color="${kit.secondary}" />
-        <stop offset="58%" stop-color="${kit.primary}" />
-        <stop offset="100%" stop-color="${kit.primary}" />
-      </linearGradient>`;
-    torsoFill = `url(#${uid})`;
-  }
-
-  return `
-    <svg viewBox="0 0 64 56" width="40" height="36" aria-hidden="true">
-      <defs>${patternDef}</defs>
-      <path d="M16 8 L4 18 L11 26 L18 20 Z" fill="${sleeveFill}" stroke="rgba(255,255,255,0.28)" stroke-width="1.2" />
-      <path d="M48 8 L60 18 L53 26 L46 20 Z" fill="${sleeveFill}" stroke="rgba(255,255,255,0.28)" stroke-width="1.2" />
-      <path d="M16 8 L24 5 Q32 10 40 5 L48 8 L46 51 L18 51 Z" fill="${torsoFill}" stroke="rgba(255,255,255,0.32)" stroke-width="1.2" />
-      <path d="M24 5 Q32 11 40 5" fill="none" stroke="${kit.trim}" stroke-width="2.4" stroke-linecap="round" />
-    </svg>`;
-}
-
-function getFormationLabel(xiPlayers) {
-  const counts = { DEF: 0, MID: 0, FWD: 0 };
-  (xiPlayers || []).forEach(p => {
-    if (counts[p.pos] !== undefined) counts[p.pos] += 1;
-  });
-  return `${counts.DEF}-${counts.MID}-${counts.FWD}`;
-}
-
-function renderPlayerJerseyCard(p, options = {}) {
-  const { captainId = null, viceId = null, showOwned = false } = options;
-  const isLocked = Boolean(p.locked);
-  const isCap = !isLocked && captainId && p.id === captainId;
-  const isVice = !isLocked && viceId && p.id === viceId;
-  const fdr = Number(p.fdr) || 3;
-  const chance = p.chance !== undefined && p.chance !== null ? Number(p.chance) : 100;
-
-  const fitnessHtml = !isLocked && chance < 50
-    ? `<span class="fitness-dot out" title="Doubtful / Out (${chance}%)"></span>`
-    : !isLocked && chance < 100
-      ? `<span class="fitness-dot doubt" title="Fitness flag (${chance}%)"></span>`
-      : "";
-
-  const armbandHtml = isCap
-    ? `<span class="cap-badge" title="Captain (2× xPts)">C</span>`
-    : isVice
-      ? `<span class="cap-badge vc" title="Vice-Captain">VC</span>`
-      : "";
-
-  const oppLabel = p.opp && p.opp !== "TBD" ? p.opp : "BLANK";
-  const fdrClass = oppLabel === "BLANK" ? "fdr-5" : `fdr-${Math.min(5, Math.max(1, fdr))}`;
-  const subTag = showOwned && p.selected_by !== undefined ? ` · ${p.selected_by}%` : "";
-
-  return `
-    <div class="jersey-card ${isLocked ? "locked" : ""}">
-      ${fitnessHtml}
-      ${armbandHtml}
-      <div class="kit-svg-wrap">${renderKitSvg(p.team || p.team_short, p.pos === "GKP")}</div>
-      <div class="j-club-tag">${esc(p.team || p.team_short || "")} · ${esc(p.pos)}${esc(subTag)}</div>
-      <div class="j-name">${esc(p.name || "Player")}</div>
-      <div class="j-opp-pill ${fdrClass}">${esc(oppLabel)}</div>
-      <div class="j-xpts">${Number(p.xpts || 0).toFixed(1)} xPts</div>
-    </div>`;
-}
-
-function renderFormationPitch(containerId, xiPlayers, options = {}) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-
-  const { formationBadgeId = null, legendContainerId = null } = options;
-  const rows = ["GKP", "DEF", "MID", "FWD"];
-
-  if (formationBadgeId) {
-    const badge = document.getElementById(formationBadgeId);
-    if (badge) badge.textContent = getFormationLabel(xiPlayers);
-  }
-
-  container.innerHTML = rows.map(pos => {
-    const line = (xiPlayers || []).filter(p => p.pos === pos);
-    const rowClass = line.length >= 5 ? "pitch-row row-5" : "pitch-row";
-    return `<div class="${rowClass}">${line.map(p => renderPlayerJerseyCard(p, options)).join("")}</div>`;
-  }).join("");
-
-  if (legendContainerId) {
-    const leg = document.getElementById(legendContainerId);
-    if (leg) {
-      leg.innerHTML = `
-        <span class="legend-item"><strong style="color:var(--fpl-amber);">C</strong> Captain (2×)</span>
-        <span class="legend-item"><strong style="color:var(--fpl-cyan);">VC</strong> Vice</span>
-        <span class="legend-item"><span class="legend-swatch fdr-1"></span><span class="legend-swatch fdr-2"></span> Easy FDR</span>
-        <span class="legend-item"><span class="legend-swatch fdr-4"></span><span class="legend-swatch fdr-5"></span> Tough FDR</span>
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--fpl-amber);border-radius:50%;"></span> Fitness Flag</span>
-      `;
-    }
-  }
-}
-
-function closeModals() {
-  document.getElementById("payModal")?.classList.remove("open");
-  document.getElementById("restoreModal")?.classList.remove("open");
-}
-
-function openPayModal() {
-  const input = document.getElementById("payPhone");
-  const msg = document.getElementById("payMsg");
-  if (input) input.value = PHONE || "";
-  if (msg) { msg.textContent = ""; msg.className = "msg"; }
-  document.getElementById("payModal")?.classList.add("open");
-}
-
-function openRestoreModal() {
-  const input = document.getElementById("restorePhone");
-  const msg = document.getElementById("restoreMsg");
-  if (input) input.value = PHONE || "";
-  if (msg) { msg.textContent = ""; msg.className = "msg"; }
-  document.getElementById("restoreModal")?.classList.add("open");
-}
-
-function applyView(viewName) {
-  const target = VIEW_TO_PATH[viewName] ? viewName : "hub";
-  document.querySelectorAll(".view-section").forEach(v => v.classList.remove("active"));
-  document.getElementById("view-" + target)?.classList.add("active");
-  document.querySelectorAll("[data-view]").forEach(btn => {
-    btn.classList.toggle("active", btn.getAttribute("data-view") === target);
-  });
-  if (target === "accuracy") loadAccuracy();
-  if (target === "changelog") loadChangelog();
-}
-
-function switchView(viewName) {
-  const target = VIEW_TO_PATH[viewName] ? viewName : "hub";
-  const nextPath = VIEW_TO_PATH[target] || "/";
-  if (window.location.pathname !== nextPath) {
-    window.history.pushState({ view: target }, "", nextPath);
-  }
-  applyView(target);
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}
-
-function scrollToHowItWorks() {
-  if (!document.getElementById("view-hub")?.classList.contains("active")) {
-    switchView("hub");
-    setTimeout(() => document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" }), 90);
-    return;
-  }
-  document.getElementById("howItWorksSection")?.scrollIntoView({ behavior: "smooth" });
-}
-
-async function copyTextToClipboard(text, targetMsgId, doneLabel) {
-  const msgEl = document.getElementById(targetMsgId);
+function readStore(key, fallback = "") {
   try {
-    await navigator.clipboard.writeText(text);
-    if (msgEl) { msgEl.className = "msg"; msgEl.textContent = doneLabel; }
+    return localStorage.getItem(key) || fallback;
   } catch (_) {
-    if (msgEl) { msgEl.className = "msg"; msgEl.textContent = "Summary ready — screenshot the card above to share!"; }
+    return fallback;
   }
 }
 
-function copyBestXiShareText() {
-  if (!DASH || !DASH.best_xi) return;
-  const xi = DASH.best_xi.xi || [];
-  const cap = xi.find(p => p.id === DASH.best_xi.captain_id && !p.locked);
-  const lines = [
-    `Chipped GW${DASH.gw} Optimal Best XI (${getFormationLabel(xi)}) — ${DASH.best_xi.total_xpts} xPts`,
-    cap ? `Captain (C): ${cap.name} (${cap.xpts} xPts)` : `Unlock full Best XI & Captaincy on Chipped`,
-    `chipped.co.ke`
-  ];
-  copyTextToClipboard(lines.join("\n"), "shareMsg", "Copied GW Best XI summary for your mini-league chat.");
+function writeStore(key, val) {
+  try {
+    if (!val) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(val));
+  } catch (_) {}
 }
 
-function copyTeamShareText() {
-  if (!LAST_TEAM_REPORT) return;
-  const r = LAST_TEAM_REPORT;
-  const capText = r.recommended_captain ? `${r.recommended_captain.name} (${r.recommended_captain.xpts} xPts)` : "N/A";
-  const moveText = r.transfer_out && r.transfer_in ? `${r.transfer_out.name} -> ${r.transfer_in.name}` : "Hold / Roll";
-  const lines = [
-    `Rate My Team — ${r.team_name} (GW${r.gw})`,
-    `Grade ${r.grade} · ${r.squad_rating}/100 (${r.squad_xpts} / ${r.optimal_xpts} xPts)`,
-    `Captain Pick: ${capText} | Move: ${moveText} | Chip: ${r.recommended_chip}`,
-    `chipped.co.ke`
-  ];
-  copyTextToClipboard(lines.join("\n"), "teamShareMsg", "Copied Rate My Team scorecard summary.");
+const state = {
+  view: "hub",
+  teamId: readStore("chipped_team_id", ""),
+  transferMode: "combined",
+  activeLeagueId: null,
+  dashboard: null,
+  playersPool: [],
+  myTeam: null,
+  accuracy: null,
+  changelog: [],
+  refId: readStore("chipped_ref_id", ""),
+  phone: readStore("chipped_phone", ""),
+  gw: null,
+  deadline: "",
+  priceKes: 20,
+  isPro: false,
+  confirmNotice: "",
+  pollTimer: null,
+  countdownTimer: null,
+};
+
+function esc(v) {
+  return String(v ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
-async function initiatePayment() {
-  const phone = document.getElementById("payPhone")?.value.trim() || "";
-  const msg = document.getElementById("payMsg");
-  if (msg) { msg.className = "msg"; msg.textContent = "Sending M-Pesa prompt..."; }
+function fdrColor(fdr) {
+  const n = Number(fdr || 3);
+  if (n <= 1) return "#00ff87";
+  if (n === 2) return "#01b863";
+  if (n === 3) return "#e7e7e7";
+  if (n === 4) return "#ff005a";
+  return "#80072d";
+}
 
-  const res = await fetch("/api/pay/stk-push", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone, gw: DASH ? DASH.gw : null })
-  }).then(r => r.json());
+function renderKitSvg(clubCode, isGkp = false) {
+  const code = String(clubCode || "UNK").toUpperCase();
+  const kit = isGkp
+    ? { primary: "#00ff87", secondary: "#110214", pattern: "solid" }
+    : CLUB_COLORS[code] || { primary: "#37003c", secondary: "#00ff87", pattern: "solid" };
 
-  if (!res.ok) {
-    if (msg) { msg.className = "msg err"; msg.textContent = res.error || "Payment initiation failed."; }
+  let detail = "";
+  if (kit.pattern === "stripes") {
+    detail = `<rect x="24" y="14" width="5" height="36" fill="${kit.secondary}" opacity="0.85"/><rect x="34" y="14" width="5" height="36" fill="${kit.secondary}" opacity="0.85"/>`;
+  } else if (kit.pattern === "halves") {
+    detail = `<rect x="31" y="14" width="16" height="36" fill="${kit.secondary}" opacity="0.82"/>`;
+  } else if (kit.pattern === "sleeves") {
+    detail = `<polygon points="15,14 6,24 12,31 18,24" fill="${kit.secondary}"/><polygon points="47,14 56,24 50,31 44,24" fill="${kit.secondary}"/>`;
+  }
+
+  return `<svg viewBox="0 0 62 54" class="kit-svg" aria-hidden="true">
+    <polygon points="16,14 46,14 56,24 50,31 44,25 44,50 18,50 18,25 12,31 6,24" fill="${kit.primary}" stroke="#0b010d" stroke-width="2"/>
+    ${detail}
+    <path d="M24,14 Q31,21 38,14" fill="none" stroke="${kit.secondary}" stroke-width="2.2"/>
+  </svg>`;
+}
+
+function renderPlayerCard(p, opts = {}) {
+  if (!p) return "";
+  const isLocked = Boolean(p.locked || p.name === "PRO PICK" || p.name === "PRO BENCH");
+  const isCap = !isLocked && Boolean(p.is_captain || opts.isCaptain);
+  const isVice = !isLocked && Boolean(p.is_vice_captain || opts.isVice);
+  const isBlank = p.opp === "TBD";
+  const chance = Number(p.chance ?? 100);
+  const dotClass = isBlank ? "dot-blank" : chance < 55 ? "dot-red" : chance < 85 ? "dot-amber" : "dot-ok";
+  const badgeHtml = isCap
+    ? `<span class="armband-mark cap" title="Captain (2x)">C</span>`
+    : isVice
+      ? `<span class="armband-mark vc" title="Vice-Captain">V</span>`
+      : `<span class="fit-dot ${dotClass}" title="${esc(p.news || `Fitness ${chance}%`)}"></span>`;
+
+  const fdrNum = Number(p.fdr ?? 3);
+  const fdrMark = isBlank
+    ? `<span class="fdr-mark" style="background:#3a2740;color:#fff;">Blank</span>`
+    : `<span class="fdr-mark" style="background:${fdrColor(fdrNum)};color:${fdrNum >= 4 ? "#fff" : "#110214"};">FDR ${esc(fdrNum)}</span>`;
+
+  return `<div class="pitch-card ${isLocked ? "locked" : ""}" ${isLocked ? 'onclick="openPayModal()" style="cursor:pointer;"' : ""}>
+    <div class="pitch-card-top">
+      <span class="pos-label">${esc(p.pos || "MID")}</span>
+      ${badgeHtml}
+    </div>
+    ${renderKitSvg(p.team, p.pos === "GKP")}
+    <div class="p-name">${isLocked ? "Pro pick" : esc(p.name || "Player")}</div>
+    <div class="p-meta">${esc(p.team || "UNK")} · ${isLocked ? "Locked" : esc(p.opp || "TBD")}</div>
+    <div class="p-foot">
+      ${fdrMark}
+      <span class="xpts-val">${esc(p.xpts ?? 0)} xPts</span>
+    </div>
+  </div>`;
+}
+
+function renderPitchBlock(starters, bench, capId, vcId) {
+  const safeStarters = Array.isArray(starters) ? starters.filter(Boolean) : [];
+  const safeBench = Array.isArray(bench) ? bench.filter(Boolean) : [];
+  const gkp = safeStarters.filter((p) => p.pos === "GKP");
+  const defs = safeStarters.filter((p) => p.pos === "DEF");
+  const mids = safeStarters.filter((p) => p.pos === "MID");
+  const fwds = safeStarters.filter((p) => p.pos === "FWD");
+  const formation = `${defs.length || 3}-${mids.length || 4}-${fwds.length || 3}`;
+
+  const makeRow = (arr) =>
+    `<div class="pitch-row">${arr.map((p) => renderPlayerCard(p, { isCaptain: p.id === capId, isVice: p.id === vcId })).join("")}</div>`;
+
+  return `<div>
+    <div class="section-header">
+      <h2>Optimal Best XI</h2>
+      <span class="meta-inline num">Formation ${esc(formation)}</span>
+    </div>
+    <div class="pitch-turf">
+      ${makeRow(gkp)}
+      ${makeRow(defs)}
+      ${makeRow(mids)}
+      ${makeRow(fwds)}
+    </div>
+    <div class="bench-strip">
+      <div class="bench-heading">Substitutes bench</div>
+      <div class="pitch-row">
+        ${safeBench.map((p) => renderPlayerCard(p)).join("")}
+      </div>
+    </div>
+    <div class="legend-bar">
+      <span><strong class="armband-mark cap">C</strong> Captain (2x)</span>
+      <span><strong class="armband-mark vc">V</strong> Vice-Captain</span>
+      <span><i class="fdr-dot" style="background:#00ff87"></i>FDR 1-2 Easy</span>
+      <span><i class="fdr-dot" style="background:#e7e7e7"></i>FDR 3 Neutral</span>
+      <span><i class="fdr-dot" style="background:#ff005a"></i>FDR 4-5 Hard</span>
+      <span><i class="fit-dot dot-amber"></i>Doubt</span>
+      <span><i class="fit-dot dot-red"></i>Flagged</span>
+    </div>
+  </div>`;
+}
+
+function renderProBanner() {
+  if (state.isPro && state.confirmNotice) {
+    return `<div class="notice-strip" role="status">
+      <p><strong>Pro unlocked:</strong> ${esc(state.confirmNotice)}</p>
+      <button type="button" class="text-action" onclick="clearConfirmNotice()">Dismiss</button>
+    </div>`;
+  }
+
+  if (!state.isPro) {
+    return `<div class="notice-strip">
+      <p>Unlock full Gameweek ${esc(state.gw ?? "")} Best XI picks, captain rankings, differentials, and Rate My Team transfer plans for <strong>KES ${esc(state.priceKes)}</strong>.</p>
+      <div class="notice-actions">
+        <button type="button" class="text-action" onclick="openRestoreModal()">Paid number</button>
+        <button type="button" class="btn btn-primary" onclick="openPayModal()">Unlock · KES ${esc(state.priceKes)}</button>
+      </div>
+    </div>`;
+  }
+
+  return "";
+}
+
+function renderProFeatureLock(featureName) {
+  if (state.isPro) return "";
+  return `<div class="lock-inline">
+    <span class="body-muted">Unlock Gameweek ${esc(state.gw ?? "")} Pro (KES ${esc(state.priceKes)}) to view full ${esc(featureName)}.</span>
+    <div class="notice-actions">
+      <button type="button" class="text-action" onclick="openRestoreModal()">Paid number</button>
+      <button type="button" class="btn btn-primary" onclick="openPayModal()">Unlock · KES ${esc(state.priceKes)}</button>
+    </div>
+  </div>`;
+}
+
+function clearConfirmNotice() {
+  state.confirmNotice = "";
+  renderView(state.view, false);
+}
+
+function startCountdown(isoDate) {
+  if (state.countdownTimer) clearInterval(state.countdownTimer);
+  const el = document.getElementById("gwCountdown");
+  if (!el) return;
+  const target = isoDate ? new Date(isoDate).getTime() : NaN;
+  if (!target || Number.isNaN(target)) {
+    el.textContent = "Deadline TBA";
     return;
   }
-
-  REF_ID = res.ref_id;
-  PHONE = res.phone || phone;
-  localStorage.setItem("chipped_ref", REF_ID);
-  localStorage.setItem("chipped_phone", PHONE);
-  if (msg) msg.textContent = res.message;
-
-  if (res.paid) {
-    setTimeout(() => { closeModals(); loadDashboard(); }, 600);
-    return;
-  }
-
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
-    const q = PHONE ? `?phone=${encodeURIComponent(PHONE)}` : "";
-    const st = await fetch(`/api/pay/status/${encodeURIComponent(REF_ID)}${q}`).then(r => r.json());
-    if (st.paid) {
-      clearInterval(pollTimer);
-      if (msg) msg.textContent = "Payment confirmed! Unlocking Pro...";
-      setTimeout(() => { closeModals(); loadDashboard(); }, 600);
-    }
-  }, 3500);
+  const tick = () => {
+    const curEl = document.getElementById("gwCountdown");
+    if (!curEl) return;
+    const diff = Math.max(0, target - Date.now());
+    const d = Math.floor(diff / 86400000);
+    const h = Math.floor((diff % 86400000) / 3600000);
+    const m = Math.floor((diff % 3600000) / 60000);
+    curEl.textContent = `${d}d ${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m`;
+  };
+  tick();
+  state.countdownTimer = setInterval(tick, 30000);
 }
 
-async function restoreWithPhone() {
-  const phone = document.getElementById("restorePhone")?.value.trim() || "";
-  const msg = document.getElementById("restoreMsg");
-  if (msg) { msg.className = "msg"; msg.textContent = "Verifying payment for this Gameweek..."; }
-
-  const res = await fetch("/api/pay/restore-phone", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone, gw: DASH ? DASH.gw : null })
-  }).then(r => r.json());
-
-  if (!res.ok || !res.paid) {
-    if (msg) { msg.className = "msg err"; msg.textContent = res.error || "Could not verify payment for that phone number."; }
-    return;
-  }
-
-  PHONE = res.phone || phone;
-  localStorage.setItem("chipped_phone", PHONE);
-  if (msg) msg.textContent = res.message;
-  setTimeout(() => { closeModals(); loadDashboard(); }, 600);
-}
-
-function updateCountdown(iso) {
-  if (!iso) return;
-  const target = new Date(iso).getTime();
-  const diff = Math.max(0, target - Date.now());
-  const d = Math.floor(diff / 86400000);
-  const h = Math.floor((diff % 86400000) / 3600000);
-  const m = Math.floor((diff % 3600000) / 60000);
-  const el = document.getElementById("statCountdown");
-  if (el) el.textContent = `${d}d ${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m`;
-}
-
-function buildAuthQuery() {
+function authQuery() {
   const params = new URLSearchParams();
-  if (REF_ID) params.set("ref_id", REF_ID);
-  if (PHONE) params.set("phone", PHONE);
+  if (state.refId) params.set("ref_id", state.refId);
+  if (state.phone) params.set("phone", state.phone);
   const qs = params.toString();
   return qs ? `?${qs}` : "";
 }
 
+function syncChrome() {
+  const gwBadge = document.getElementById("topGwBadge");
+  if (gwBadge && state.gw) gwBadge.textContent = `GW ${state.gw}`;
+  if (state.deadline) startCountdown(state.deadline);
+
+  document.querySelectorAll("[data-price-kes]").forEach((el) => {
+    el.textContent = `KES ${state.priceKes}`;
+  });
+
+  const navActions = document.getElementById("navActions");
+  if (navActions) {
+    if (state.isPro) {
+      navActions.innerHTML = `<span class="pro-active-label num">Pro active${state.phone ? ` · +${esc(state.phone)}` : ""}</span>`;
+    } else {
+      navActions.innerHTML = `
+        <button type="button" class="text-action" onclick="openRestoreModal()">Paid number</button>
+        <button type="button" class="btn btn-primary" onclick="openPayModal()">Unlock · KES ${esc(state.priceKes)}</button>
+      `;
+    }
+  }
+
+  document.querySelectorAll("[data-route]").forEach((link) => {
+    const target = link.getAttribute("data-route");
+    const isActive = target === state.view;
+    link.classList.toggle("active", isActive);
+    if (isActive) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+}
+
+function normalizeDashboardPayload(raw) {
+  const data = raw || {};
+  const bestXi = data.best_xi || {};
+  const starters = bestXi.xi || [];
+  const bench = bestXi.bench || [];
+  const squad = data.squad || {
+    starters,
+    bench,
+    captain: starters.find((p) => p && p.id === bestXi.captain_id) || null,
+    vice_captain: starters.find((p) => p && p.id === bestXi.vice_id) || null,
+  };
+  const topPick = data.top_pick || (Array.isArray(data.public_top) ? data.public_top[0] : null);
+  return {
+    ...data,
+    deadline: data.deadline || data.deadline_time || "",
+    optimal_xi_xpts: data.optimal_xi_xpts ?? bestXi.total_xpts ?? 0,
+    top_pick: topPick,
+    squad,
+    captain_picks: data.captain_picks || [...starters].sort((a, b) => Number(b.xpts || 0) - Number(a.xpts || 0)).slice(0, 5),
+  };
+}
+
 async function loadDashboard() {
-  DASH = await fetch(`/api/dashboard${buildAuthQuery()}`).then(r => r.json());
-
-  ["navPrice", "heroPrice", "bannerPrice", "guidePrice", "modalPrice", "payBtnPrice"].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = DASH.price_kes;
-  });
-
-  if (document.getElementById("statGw")) document.getElementById("statGw").textContent = `GW ${DASH.gw}`;
-  if (document.getElementById("pitchWatermarkText")) {
-    document.getElementById("pitchWatermarkText").textContent = `chipped.co.ke · GW ${DASH.gw} Best XI`;
-  }
-  updateCountdown(DASH.deadline_time);
-
-  if (DASH.public_top?.length && document.getElementById("statTopPick")) {
-    document.getElementById("statTopPick").textContent = `${DASH.public_top[0].name} (${DASH.public_top[0].xpts})`;
-  }
-  if (document.getElementById("statXiPts") && DASH.best_xi) {
-    document.getElementById("statXiPts").textContent = `${DASH.best_xi.total_xpts} xPts`;
-  }
-
-  const nav = document.getElementById("navActions");
-  if (nav) {
-    nav.innerHTML = DASH.is_pro
-      ? `${PHONE ? `<span class="pill">+${esc(PHONE)}</span>` : ""}<span class="pill pro">PRO ACTIVE</span>`
-      : `<button class="btn btn-ghost" onclick="openRestoreModal()">Paid Number</button>
-         <button class="btn btn-primary" onclick="openPayModal()">Unlock Pro · KES ${DASH.price_kes}</button>`;
-  }
-
-  if (document.getElementById("proBadge")) {
-    document.getElementById("proBadge").textContent = DASH.is_pro ? "PRO UNLOCKED" : "PREVIEW MODE";
-  }
-  if (document.getElementById("lockBanner")) {
-    document.getElementById("lockBanner").style.display = DASH.is_pro ? "none" : "flex";
-  }
-
-  const xi = DASH.best_xi?.xi || [];
-  renderFormationPitch("bestXiPitch", xi, {
-    captainId: DASH.best_xi?.captain_id,
-    viceId: DASH.best_xi?.vice_id,
-    formationBadgeId: "formationPill",
-    legendContainerId: "bestXiLegend",
-  });
-  renderFormationPitch("squadViewPitch", xi, {
-    captainId: DASH.best_xi?.captain_id,
-    viceId: DASH.best_xi?.vice_id,
-    formationBadgeId: "squadViewFormation",
-    legendContainerId: "squadViewLegend",
-  });
-
-  const capCandidates = [...xi].sort((a, b) => b.xpts - a.xpts).slice(0, 3);
-  const capHtml = capCandidates.map((p, i) => `
-    <div class="cap-item ${p.locked ? "locked" : ""}">
-      <div style="display:flex;align-items:center;gap:10px;">
-        <div class="cap-rank">#${i + 1}</div>
-        <div>
-          <div style="font-weight:800;font-size:0.92rem;">${esc(p.name)} <span style="color:var(--muted);font-size:0.76rem;">(${esc(p.team)})</span></div>
-          <div style="font-size:0.76rem;color:var(--muted);">${esc(p.opp)} · FDR ${p.fdr}</div>
-        </div>
-      </div>
-      <div style="text-align:right;" class="num">
-        <div style="font-weight:900;color:var(--fpl-mint);font-size:0.94rem;">${(p.xpts * 2).toFixed(1)} pts</div>
-        <div style="font-size:0.7rem;color:var(--muted);">2× Captain</div>
-      </div>
-    </div>
-  `).join("");
-  if (document.getElementById("captainSpotlight")) document.getElementById("captainSpotlight").innerHTML = capHtml;
-  if (document.getElementById("captainsViewList")) document.getElementById("captainsViewList").innerHTML = capHtml;
-
-  const topHtml = (DASH.public_top || []).map(p => `
-    <tr>
-      <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
-      <td>${esc(p.pos)}</td>
-      <td class="num">£${Number(p.price).toFixed(1)}m</td>
-      <td>${esc(p.opp)}</td>
-      <td><span class="fdr fdr-${p.fdr}">${p.fdr}</span></td>
-      <td class="num"><strong>${p.xpts}</strong></td>
-    </tr>
-  `).join("");
-  if (document.getElementById("publicTopBody")) document.getElementById("publicTopBody").innerHTML = topHtml;
-  if (document.getElementById("playersViewBody")) document.getElementById("playersViewBody").innerHTML = topHtml;
-
-  const diffHtml = (DASH.differentials || []).map(p => `
-    <tr class="${p.locked ? "locked-row" : ""}">
-      <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
-      <td class="num">${p.selected_by}%</td>
-      <td>${esc(p.opp)}</td>
-      <td class="num" style="color:var(--fpl-mint);"><strong>${p.xpts}</strong></td>
-    </tr>
-  `).join("");
-  if (document.getElementById("differentialsBody")) document.getElementById("differentialsBody").innerHTML = diffHtml;
-  if (document.getElementById("scoutViewBody")) document.getElementById("scoutViewBody").innerHTML = diffHtml;
-
-  if (document.getElementById("valueBody")) {
-    document.getElementById("valueBody").innerHTML = (DASH.value_picks || []).map(p => `
-      <tr>
-        <td><strong>${esc(p.name)}</strong> <span style="color:var(--muted);font-size:0.76rem;">${esc(p.team)}</span></td>
-        <td class="num">£${Number(p.price).toFixed(1)}m</td>
-        <td class="num">${p.xpts}</td>
-        <td class="num" style="color:var(--fpl-cyan);"><strong>${p.value_ratio}</strong></td>
-      </tr>
-    `).join("");
-  }
-
-  if (document.getElementById("trendingBody")) {
-    document.getElementById("trendingBody").innerHTML = (DASH.trending_in || []).map(p => `
-      <tr>
-        <td><strong>${esc(p.name)}</strong></td>
-        <td>${esc(p.team)}</td>
-        <td class="num">£${Number(p.price).toFixed(1)}m</td>
-        <td class="num" style="color:var(--fpl-mint);">+${Number(p.transfers_in).toLocaleString()}</td>
-      </tr>
-    `).join("");
-  }
-
-  const moversHtml = (DASH.price_movers && DASH.price_movers.length)
-    ? DASH.price_movers.map(p => `
-        <tr>
-          <td><strong>${esc(p.name)}</strong></td>
-          <td>${esc(p.team)}</td>
-          <td class="num">£${Number(p.price).toFixed(1)}m</td>
-          <td class="num" style="color:${p.price_delta > 0 ? "var(--fpl-mint)" : "var(--fpl-pink)"};">
-            <strong>${p.price_delta > 0 ? "+" : ""}£${Number(p.price_delta).toFixed(1)}m</strong>
-          </td>
-        </tr>
-      `).join("")
-    : `<tr><td colspan="4" style="color:var(--muted);">No price changes recorded yet this Gameweek.</td></tr>`;
-  if (document.getElementById("priceMoversBody")) document.getElementById("priceMoversBody").innerHTML = moversHtml;
-  if (document.getElementById("pricesViewBody")) document.getElementById("pricesViewBody").innerHTML = moversHtml;
-
-  const fixHtml = (DASH.fixtures || []).map(f => `
-    <tr>
-      <td><strong>${esc(f.home_name)}</strong> (${esc(f.home)})</td>
-      <td><span class="fdr fdr-${f.home_fdr}">${f.home_fdr}</span></td>
-      <td><strong>${esc(f.away_name)}</strong> (${esc(f.away)})</td>
-      <td><span class="fdr fdr-${f.away_fdr}">${f.away_fdr}</span></td>
-    </tr>
-  `).join("");
-  if (document.getElementById("fixturesBody")) document.getElementById("fixturesBody").innerHTML = fixHtml;
-  if (document.getElementById("fixturesViewBody")) document.getElementById("fixturesViewBody").innerHTML = fixHtml;
-
-  if (document.getElementById("injuriesBody")) {
-    document.getElementById("injuriesBody").innerHTML = (DASH.injuries || []).map(p => `
-      <tr>
-        <td><strong>${esc(p.name)}</strong></td>
-        <td>${esc(p.team)}</td>
-        <td class="num">${p.chance}%</td>
-        <td style="color:var(--muted);font-size:0.8rem;">${esc(p.news || "Doubtful")}</td>
-      </tr>
-    `).join("");
-  }
-
-  const links = [];
-  if (DASH.support?.email) links.push(`<a href="mailto:${esc(DASH.support.email)}">${esc(DASH.support.email)}</a>`);
-  if (DASH.support?.whatsapp) links.push(`<a href="https://wa.me/${esc(DASH.support.whatsapp)}" target="_blank">WhatsApp</a>`);
-  if (DASH.support?.x_url) links.push(`<a href="${esc(DASH.support.x_url)}" target="_blank">X</a>`);
-  if (document.getElementById("footerLinks")) {
-    document.getElementById("footerLinks").innerHTML = links.length ? " · " + links.join(" · ") : "";
-  }
+  const res = await fetch(`/api/dashboard${authQuery()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Dashboard request failed (${res.status})`);
+  const raw = await res.json();
+  const data = normalizeDashboardPayload(raw);
+  state.dashboard = data;
+  state.gw = data.gw ?? state.gw;
+  state.deadline = data.deadline ?? state.deadline;
+  state.priceKes = Number(data.price_kes || 20);
+  state.isPro = Boolean(data.is_pro);
+  syncChrome();
+  return state.dashboard;
 }
 
-function setTransferPlanMode(mode) {
-  TRANSFER_PLAN_MODE = mode;
-  if (LAST_TEAM_REPORT) renderMyTeamReport(LAST_TEAM_REPORT);
-}
-
-function renderMyTeamReport(res) {
-  const out = document.getElementById("myTeamResult");
-  if (!out) return;
-
-  const barsHtml = ["GKP", "DEF", "MID", "FWD"].map(pos => {
-    const pct = (res.pos_bars && res.pos_bars[pos]) || 75;
-    return `
-      <div class="pos-bar-row">
-        <span>${pos}</span>
-        <div class="pos-track"><div class="pos-fill" style="width:${pct}%;"></div></div>
-        <span class="num">${pct}%</span>
-      </div>`;
-  }).join("");
-
-  const insightsHtml = (res.insights || []).map(line => `<li>${esc(line)}</li>`).join("");
-
-  const activeMoves = TRANSFER_PLAN_MODE === "combined" ? (res.combined_plan || []) : (res.pick_one_plan || []);
-  const movesHtml = activeMoves.length
-    ? activeMoves.map(m => `
-        <div class="transfer-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong style="color:var(--fpl-mint);">+${m.gain_5gw} xPts over the next 5 gameweeks</strong>
-            ${m.hit_cost > 0 ? `<span class="hit-pill">-${m.hit_cost} HIT</span>` : `<span class="pill pro">FREE TRANSFER</span>`}
-          </div>
-          <div class="transfer-pair">
-            <div class="info-box">
-              <div class="sec-kicker" style="color:var(--fpl-pink);">OUT</div>
-              <strong>${esc(m.out.name)}</strong> <span class="muted">(${esc(m.out.team)} · £${Number(m.out.price).toFixed(1)}m)</span>
-              <div class="muted">${esc(m.out.opp)} · ${m.out.xpts} GW xPts</div>
-            </div>
-            <div style="text-align:center;font-weight:900;color:var(--fpl-mint);">→</div>
-            <div class="info-box">
-              <div class="sec-kicker">IN</div>
-              <strong>${esc(m.in.name)}</strong> <span class="muted">(${esc(m.in.team)} · £${Number(m.in.price).toFixed(1)}m)</span>
-              <div class="muted">${esc(m.in.opp)} · ${m.in.xpts} GW xPts</div>
-            </div>
-          </div>
-        </div>
-      `).join("")
-    : `<p class="muted" style="margin-top:8px;">No urgent transfer upgrade clears the net xPts threshold — rolling your transfer is viable.</p>`;
-
-  const leaguesHtml = (res.mini_leagues || []).length
-    ? (res.mini_leagues || []).map(lg => `
-        <div class="league-row">
-          <div>
-            <strong>${esc(lg.name)}</strong>
-            <div class="muted">League ID: ${lg.id} · You're #${lg.rank || "-"}</div>
-          </div>
-          <button class="btn btn-sm btn-ghost" onclick="inspectMiniLeague(${lg.id})">Inspect</button>
-        </div>
-      `).join("")
-    : `<p class="muted" style="margin-top:8px;">No classic private mini-leagues found on this entry.</p>`;
-
-  const availHtml = (res.available_chips || []).length
-    ? (res.available_chips || []).map(c => `<span class="pill pro">${esc(c.label)}</span>`).join(" ")
-    : `<span class="pill used">None left this half</span>`;
-
-  const usedHtml = (res.used_chips || []).length
-    ? (res.used_chips || []).map(u => `<span class="pill used">${esc(u.chip)} (GW${u.gw})</span>`).join(" ")
-    : `<span class="muted">None used yet this half</span>`;
-
-  out.innerHTML = `
-    <div class="share-card">
-      <div class="share-card-header">
-        <div class="grade-hero">
-          <div class="grade-letter grade-${esc(res.grade)}">${esc(res.grade)}</div>
-          <div>
-            <div class="sec-kicker">AI Squad Rating · GW ${res.gw}</div>
-            <div style="font-size:1.35rem;font-weight:900;" class="num">${res.squad_rating}/100 <span class="muted">vs. today's optimal squad</span></div>
-            <div class="muted">${esc(res.team_name)} · ${esc(res.manager)}</div>
-          </div>
-        </div>
-        <button class="btn btn-sm btn-primary" onclick="copyTeamShareText()">Copy Scorecard</button>
-      </div>
-
-      <div class="pos-bars">${barsHtml}</div>
-      <ul class="insight-list">${insightsHtml}</ul>
-
-      <div class="grid-3" style="margin-top:14px;">
-        <div class="info-box">
-          <div class="metric-label">Projected Score (XI, 2× C)</div>
-          <div class="metric-val mint num">${res.squad_xpts} xPts</div>
-        </div>
-        <div class="info-box">
-          <div class="metric-label">Squad Sell Value + Bank</div>
-          <div class="metric-val num">£${Number(res.sell_value).toFixed(1)}m <span class="muted">(£${Number(res.bank).toFixed(1)}m ITB)</span></div>
-        </div>
-        <div class="info-box">
-          <div class="metric-label">Chip Call</div>
-          <div class="metric-val" style="color:var(--fpl-cyan);">${esc(res.recommended_chip)}</div>
-        </div>
-      </div>
-
-      <div class="share-card-footer">
-        <span>Screenshot &amp; share in your mini-league chat</span>
-        <span class="watermark-brand">chipped.co.ke</span>
-      </div>
-      <div class="msg" id="teamShareMsg"></div>
-    </div>
-
-    <div class="card" style="margin-top:16px;background:rgba(21,0,24,0.72);">
-      <div class="card-header">
-        <div>
-          <div class="sec-kicker">Your Pitch &amp; Bench · <span id="userTeamFormation">${esc(res.formation)}</span></div>
-          <h3 class="card-title">Starting XI &amp; Bench Breakdown</h3>
-        </div>
-      </div>
-      <div class="pitch-wrap" id="userTeamPitch"></div>
-      <div class="pitch-legend" id="userTeamLegend"></div>
-      <div class="bench-strip">
-        <div class="sec-kicker">Bench</div>
-        <div class="bench-row">${(res.bench || []).map(p => renderPlayerJerseyCard(p, { showOwned: true })).join("")}</div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;background:rgba(21,0,24,0.72);">
-      <div class="card-header">
-        <div>
-          <div class="sec-kicker">5-Gameweek Horizon</div>
-          <h3 class="card-title">Suggested Transfers</h3>
-        </div>
-        <div class="plan-toggle">
-          <button class="btn btn-sm ${TRANSFER_PLAN_MODE === "combined" ? "btn-primary" : "btn-ghost"}" onclick="setTransferPlanMode('combined')">Combined Plan</button>
-          <button class="btn btn-sm ${TRANSFER_PLAN_MODE === "pick_one" ? "btn-primary" : "btn-ghost"}" onclick="setTransferPlanMode('pick_one')">Pick One</button>
-        </div>
-      </div>
-      ${movesHtml}
-    </div>
-
-    <div class="grid-2" style="margin-top:16px;">
-      <div class="card" style="background:rgba(21,0,24,0.72);">
-        <div class="card-header">
-          <h3 class="card-title">4-Chip Strategy: ${esc(res.recommended_chip)}</h3>
-          <span class="pill pro">CHIP ADVISOR</span>
-        </div>
-        <p style="font-size:0.88rem;margin-bottom:10px;">${esc(res.chip_advice)}</p>
-        ${res.expiry_note ? `<p style="font-size:0.82rem;color:var(--fpl-amber);margin-bottom:10px;">${esc(res.expiry_note)}</p>` : ""}
-        <div style="display:flex;flex-direction:column;gap:8px;font-size:0.82rem;">
-          <div><span class="muted">Available:</span> ${availHtml}</div>
-          <div><span class="muted">Used:</span> ${usedHtml}</div>
-        </div>
-      </div>
-
-      <div class="card" style="background:rgba(21,0,24,0.72);">
-        <div class="card-header">
-          <h3 class="card-title">Check Your Mini-Leagues</h3>
-        </div>
-        ${leaguesHtml}
-        <div class="rmt-form" style="margin-top:12px;">
-          <input type="text" inputmode="numeric" id="customLeagueIdInput" placeholder="Enter League ID directly" />
-          <button class="btn btn-sm btn-ghost" onclick="inspectMiniLeague()">Load League</button>
-        </div>
-        <div id="miniLeagueDetail" style="margin-top:10px;"></div>
-      </div>
-    </div>
-  `;
-
-  renderFormationPitch("userTeamPitch", res.xi || [], {
-    captainId: res.captain_id,
-    viceId: res.vice_id,
-    showOwned: true,
-    formationBadgeId: "userTeamFormation",
-    legendContainerId: "userTeamLegend",
-  });
-}
-
-async function analyzeMyTeam() {
-  const tid = document.getElementById("teamIdInput")?.value.trim() || "";
-  const out = document.getElementById("myTeamResult");
-  if (!out) return;
-  if (!tid || !/^\d+$/.test(tid)) {
-    out.textContent = "Please enter a valid numeric FPL Team ID.";
-    return;
+async function loadPlayersPool() {
+  try {
+    const res = await fetch(`/api/players${authQuery()}`, { cache: "no-store" });
+    if (!res.ok) return state.playersPool;
+    const data = await res.json();
+    state.playersPool = Array.isArray(data.players) ? data.players : [];
+    return state.playersPool;
+  } catch (_) {
+    return state.playersPool;
   }
-  out.textContent = "Grading your squad, positional efficiency, 5-GW transfers, and mini-leagues...";
-  const res = await fetch(`/api/my-team/${encodeURIComponent(tid)}${buildAuthQuery()}`).then(r => r.json());
-  if (!res.ok) {
-    out.innerHTML = `<span style="color:#ff85a8;">${esc(res.error)}</span>`;
-    if (res.locked) openPayModal();
-    return;
-  }
-  LAST_TEAM_REPORT = res;
-  renderMyTeamReport(res);
-}
-
-async function inspectMiniLeague(passedId = null) {
-  const lid = passedId || document.getElementById("customLeagueIdInput")?.value.trim() || "";
-  const box = document.getElementById("miniLeagueDetail");
-  if (!box || !lid) return;
-  box.textContent = "Loading mini-league standings...";
-  const res = await fetch(`/api/league/${encodeURIComponent(lid)}${buildAuthQuery()}`).then(r => r.json());
-  if (!res.ok) {
-    box.innerHTML = `<span style="color:#ff85a8;">${esc(res.error)}</span>`;
-    return;
-  }
-  const rows = (res.top_entries || []).map(r => `
-    <tr>
-      <td class="num">#${r.rank}</td>
-      <td><strong>${esc(r.team_name)}</strong> <span class="muted">(${esc(r.manager)})</span></td>
-      <td class="num">${r.event_total}</td>
-      <td class="num"><strong>${r.total}</strong></td>
-    </tr>
-  `).join("");
-  box.innerHTML = `
-    <div class="sec-kicker" style="margin-bottom:6px;">${esc(res.name)} · Top ${res.managers_count} Shown</div>
-    <div class="table-wrap"><table><thead><tr><th>Rank</th><th>Team</th><th>GW</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table></div>
-  `;
 }
 
 async function loadAccuracy() {
-  const box = document.getElementById("accuracyContainer");
-  if (!box) return;
-  const data = await fetch("/api/accuracy").then(r => r.json());
-  const rows = (data.history || []).map(r => `
-    <tr>
-      <td class="num">GW ${r.gw}</td>
-      <td><strong>${esc(r.player_name)}</strong></td>
-      <td class="num">${r.predicted_xpts} xPts</td>
-      <td class="num">${r.actual_pts !== null && r.actual_pts !== undefined ? r.actual_pts + " pts" : "Pending"}</td>
-    </tr>
-  `).join("");
-  box.innerHTML = `
-    <div class="grid-2" style="margin-bottom:14px;">
-      <div class="info-box"><div class="metric-label">Settled Gameweeks</div><div class="metric-val mint num">${data.settled_count || 0}</div></div>
-      <div class="info-box"><div class="metric-label">6+ Raw Points Hit Rate</div><div class="metric-val mint num">${data.hit_rate || 0}%</div></div>
-    </div>
-    ${rows ? `<div class="table-wrap"><table><thead><tr><th>GW</th><th>Top Captain Pick</th><th>Predicted</th><th>Actual</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="muted">No settled Gameweek logs recorded in SQLite yet — picks will populate automatically as Gameweeks complete.</p>`}
-  `;
+  try {
+    const res = await fetch("/api/accuracy");
+    if (!res.ok) return state.accuracy;
+    const data = await res.json();
+    state.accuracy = data;
+    return data;
+  } catch (_) {
+    return state.accuracy;
+  }
 }
 
 async function loadChangelog() {
-  const box = document.getElementById("changelogList");
-  if (!box) return;
-  const data = await fetch("/api/changelog").then(r => r.json());
-  box.innerHTML = (data.entries || []).map(e => `
-    <div class="faq-item" style="margin-bottom:10px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-        <strong>${esc(e.version)} — ${esc(e.title)}</strong>
-        <span class="pill pro">${esc(e.date)}</span>
-      </div>
-      <ul class="insight-list">${(e.items || []).map(i => `<li>${esc(i)}</li>`).join("")}</ul>
-    </div>
-  `).join("");
+  try {
+    const res = await fetch("/api/changelog");
+    if (!res.ok) return state.changelog;
+    const data = await res.json();
+    state.changelog = Array.isArray(data.entries) ? data.entries : [];
+    return state.changelog;
+  } catch (_) {
+    return state.changelog;
+  }
 }
 
-window.addEventListener("popstate", () => {
-  applyView(PATH_TO_VIEW[window.location.pathname] || "hub");
+function renderPlayerTable(rows, emptyMsg = "No players match.") {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+  if (!list.length) return `<p class="body-muted">${esc(emptyMsg)}</p>`;
+  return `<div class="table-wrap"><table class="data-table">
+    <thead><tr><th>Player</th><th>Club</th><th>Pos</th><th>Price</th><th>Owned</th><th>Next fixture</th><th>xPts</th></tr></thead>
+    <tbody>${list.map((p) => {
+      const isLocked = Boolean(p.locked || p.name === "PRO PICK");
+      return `<tr ${isLocked ? 'onclick="openPayModal()" style="cursor:pointer;"' : ""}>
+        <td><strong>${isLocked ? "Pro pick" : esc(p.name)}</strong></td>
+        <td>${esc(p.team)}</td>
+        <td>${esc(p.pos)}</td>
+        <td class="num">£${esc(p.cost ?? p.price ?? 0)}m</td>
+        <td class="num">${esc(p.ownership ?? p.selected_by ?? 0)}%</td>
+        <td>${esc(p.opp || "TBD")}</td>
+        <td class="num"><strong class="xpts-val">${esc(p.xpts ?? 0)}</strong></td>
+      </tr>`;
+    }).join("")}</tbody>
+  </table></div>`;
+}
+
+function renderMyTeamHtml(mt) {
+  if (!mt) return "";
+  const starters = Array.isArray(mt.starters) ? mt.starters : (Array.isArray(mt.xi) ? mt.xi : []);
+  const bench = Array.isArray(mt.bench) ? mt.bench : [];
+  const capId = mt.captain_id || starters.find((p) => p && p.is_captain)?.id;
+  const vcId = mt.vice_id || starters.find((p) => p && p.is_vice_captain)?.id;
+  const posEff = mt.pos_efficiency || mt.pos_bars || {};
+  const activeMoves = state.transferMode === "combined"
+    ? (Array.isArray(mt.combined_plan) ? mt.combined_plan : [])
+    : (Array.isArray(mt.pick_one) ? mt.pick_one : (Array.isArray(mt.pick_one_plan) ? mt.pick_one_plan : []));
+  const chip = mt.chip_strategy || {
+    recommended: mt.recommended_chip || "HOLD",
+    reason: mt.chip_advice || "",
+    available: (mt.available_chips || []).map((c) => ({ code: c.label || c.code || c })),
+    used: (mt.used_chips || []).map((u) => ({ code: u.chip || u.code || u, event: u.gw || u.event || "" })),
+  };
+  const leagues = Array.isArray(mt.mini_leagues) ? mt.mini_leagues : [];
+
+  const posBars = ["GKP", "DEF", "MID", "FWD"].map((pos) => {
+    const pct = Number(posEff[pos] ?? 0);
+    return `<div class="pos-bar-row">
+      <div class="pos-bar-meta"><span>${pos} strength</span><strong class="num">${pct}%</strong></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.max(4, pct))}%"></div></div>
+    </div>`;
+  }).join("");
+
+  const transferHtml = activeMoves.length
+    ? activeMoves.filter((mv) => mv && mv.out && mv.in).map((mv) => `<div class="transfer-row">
+        <div><strong>Out:</strong> ${esc(mv.out.name)} (${esc(mv.out.team)}, £${esc(mv.out.cost ?? mv.out.price ?? 0)}m, ${esc(mv.out.xpts)} xPts)</div>
+        <div><strong>In:</strong> ${esc(mv.in.name)} (${esc(mv.in.team)}, £${esc(mv.in.cost ?? mv.in.price ?? 0)}m, ${esc(mv.in.xpts)} xPts)</div>
+        <div class="meta-inline num">Projected gain: +${esc(mv.gain_5gw ?? mv.gain ?? 0)} xPts over 5 GWs</div>
+      </div>`).join("")
+    : `<p class="body-muted">No clear upgrade swap found within current budget and club limits.</p>`;
+
+  const leaguesHtml = leagues.length
+    ? `<div class="table-wrap"><table class="data-table">
+        <thead><tr><th>League</th><th>Your rank</th><th>Standings</th></tr></thead>
+        <tbody>${leagues.map((lg) => `<tr>
+          <td><strong>${esc(lg.name)}</strong></td>
+          <td class="num">#${esc(lg.rank ?? "-")}</td>
+          <td><button type="button" class="text-action" onclick="inspectLeague(${Number(lg.id)})">View table</button></td>
+        </tr>`).join("")}</tbody>
+      </table></div>`
+    : `<p class="body-muted">No classic mini-leagues returned for this team.</p>`;
+
+  return `<section class="section-block">
+    <div class="rmt-summary">
+      <div class="grade-box">
+        <span class="meta-inline">Squad grade</span>
+        <div class="grade-letter">${esc(mt.grade || "C")}</div>
+        <strong class="num">${esc(mt.rating ?? mt.squad_rating ?? 0)} / 100</strong>
+        <p class="meta-inline" style="margin-top:6px;">${esc(mt.team_name || "")}</p>
+      </div>
+      <div>
+        <div class="stat-grid-4">
+          <div><span>Projected XI</span><strong class="num">${esc(mt.projected_xi_xpts ?? mt.squad_xpts ?? 0)} xPts</strong></div>
+          <div><span>Optimal XI</span><strong class="num">${esc(mt.optimal_xi_xpts ?? mt.optimal_xpts ?? 0)} xPts</strong></div>
+          <div><span>Sell value</span><strong class="num">£${esc(mt.sell_value ?? 0)}m</strong></div>
+          <div><span>In the bank</span><strong class="num">£${esc(mt.bank ?? 0)}m</strong></div>
+        </div>
+        ${posBars}
+      </div>
+    </div>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+      <ul class="body-list">${(Array.isArray(mt.insights) ? mt.insights : []).map((line) => `<li>${esc(line)}</li>`).join("")}</ul>
+    </div>
+  </section>
+
+  <section class="section-block">
+    ${renderPitchBlock(starters, bench, capId, vcId)}
+  </section>
+
+  <section class="section-block">
+    <div class="section-header">
+      <h2>Suggested transfer moves</h2>
+      <div class="segmented-control" role="tablist" aria-label="Transfer plan mode">
+        <button type="button" role="tab" class="seg-tab" aria-selected="${state.transferMode === "combined"}" onclick="setTransferMode('combined')">Combined plan</button>
+        <button type="button" role="tab" class="seg-tab" aria-selected="${state.transferMode === "one"}" onclick="setTransferMode('one')">Single transfer</button>
+      </div>
+    </div>
+    ${transferHtml}
+    ${renderProFeatureLock("multi-transfer plans")}
+  </section>
+
+  <section class="section-block">
+    <div class="section-header">
+      <h2>Chip timing strategy</h2>
+      <span class="meta-inline">Action: <strong style="color:var(--accent);">${esc(chip.recommended || "HOLD")}</strong></span>
+    </div>
+    <p class="body-muted">${esc(chip.reason || "")}</p>
+    <div class="chip-summary">
+      <div><strong>Available chips:</strong> ${(Array.isArray(chip.available) ? chip.available : []).map((c) => esc(c.code)).join(", ") || "None"}</div>
+      <div><strong>Used chips:</strong> ${(Array.isArray(chip.used) ? chip.used : []).map((c) => `${esc(c.code)} (GW${esc(c.event)})`).join(", ") || "None"}</div>
+    </div>
+  </section>
+
+  <section class="section-block">
+    <div class="section-header">
+      <h2>Your classic mini-leagues</h2>
+    </div>
+    ${leaguesHtml}
+    <div id="leagueStandingsBox"></div>
+  </section>`;
+}
+
+async function analyzeMyTeam(teamIdVal) {
+  const inputEl = document.getElementById("teamIdInput");
+  const raw = String(teamIdVal ?? inputEl?.value ?? "").trim();
+  const tid = Number(raw);
+  const box = document.getElementById("myTeamResult");
+
+  if (!Number.isInteger(tid) || tid <= 0) {
+    if (box) {
+      box.innerHTML = `<section class="section-block"><p class="body-muted">Enter a valid numeric FPL Team ID (for example, 123456).</p></section>`;
+    }
+    return;
+  }
+
+  state.teamId = String(tid);
+  writeStore("chipped_team_id", state.teamId);
+
+  if (box) box.innerHTML = `<section class="section-block"><p class="body-muted">Analysing FPL squad #${esc(tid)}...</p></section>`;
+
+  try {
+    const res = await fetch(`/api/my-team/${tid}${authQuery()}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      if (box) {
+        box.innerHTML = `<section class="section-block">
+          <p class="body-muted">${esc(data.detail || data.error || "Could not load squad.")}</p>
+          ${data.locked ? `<button type="button" class="btn btn-primary" style="margin-top:12px;" onclick="openPayModal()">Unlock · KES ${esc(state.priceKes)}</button>` : ""}
+        </section>`;
+      }
+      if (data.locked) openPayModal();
+      return;
+    }
+    state.myTeam = data;
+    if (box) box.innerHTML = renderMyTeamHtml(data);
+  } catch (_) {
+    if (box) {
+      box.innerHTML = `<section class="section-block"><p class="body-muted">Network error while loading squad #${esc(tid)}.</p></section>`;
+    }
+  }
+}
+
+function setTransferMode(mode) {
+  state.transferMode = mode === "one" ? "one" : "combined";
+  const box = document.getElementById("myTeamResult");
+  if (box && state.myTeam) box.innerHTML = renderMyTeamHtml(state.myTeam);
+}
+
+async function inspectLeague(leagueId) {
+  state.activeLeagueId = leagueId;
+  const box = document.getElementById("leagueStandingsBox");
+  if (!box) return;
+  box.innerHTML = `<p class="body-muted" style="margin-top:14px">Loading standings...</p>`;
+  const tidParam = state.teamId ? `team_id=${encodeURIComponent(state.teamId)}` : "";
+  const baseAuth = authQuery();
+  const qs = baseAuth
+    ? (tidParam ? `${baseAuth}&${tidParam}` : baseAuth)
+    : (tidParam ? `?${tidParam}` : "");
+
+  try {
+    const res = await fetch(`/api/league/${leagueId}${qs}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      box.innerHTML = `<div class="lock-inline">
+        <span class="body-muted">${esc(data.detail || data.error || "Unlock Pro to view full league standings.")}</span>
+        <button type="button" class="btn btn-primary" onclick="openPayModal()">Unlock · KES ${esc(state.priceKes)}</button>
+      </div>`;
+      return;
+    }
+    const rows = Array.isArray(data.top_entries) ? data.top_entries : [];
+    box.innerHTML = `<div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);">
+      <h3 style="margin-bottom:10px;">${esc(data.name)}</h3>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Rank</th><th>Team</th><th>Manager</th><th>GW pts</th><th>Total</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr>
+          <td class="num">${esc(r.rank)}</td>
+          <td><strong>${esc(r.team_name)}</strong></td>
+          <td>${esc(r.manager)}</td>
+          <td class="num">${esc(r.event_total)}</td>
+          <td class="num">${esc(r.total)}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+    </div>`;
+  } catch (_) {
+    box.innerHTML = `<p class="body-muted" style="margin-top:14px">Could not load standings right now.</p>`;
+  }
+}
+
+async function renderView(viewName, push = true) {
+  const pathMap = {
+    hub: "/",
+    squad: "/squad",
+    captains: "/captains",
+    prices: "/prices",
+    players: "/players",
+    scout: "/scout",
+    fixtures: "/fixtures",
+    "my-team": "/my-team",
+    accuracy: "/accuracy",
+    cup: "/cup",
+    "how-it-works": "/how-it-works",
+    privacy: "/privacy",
+    terms: "/terms",
+    "data-and-methodology": "/data-and-methodology",
+    changelog: "/changelog",
+  };
+  state.view = pathMap[viewName] ? viewName : "hub";
+  if (push && window.location.pathname !== pathMap[state.view]) {
+    try {
+      history.pushState({ view: state.view }, "", pathMap[state.view]);
+    } catch (_) {}
+  }
+  syncChrome();
+
+  const main = document.getElementById("viewContainer");
+  if (!main) return;
+
+  let dash = state.dashboard;
+  if (!dash) {
+    try {
+      dash = await loadDashboard();
+    } catch (err) {
+      main.innerHTML = `<section class="section-block">
+        <h2>Unable to load Gameweek data</h2>
+        <p class="body-muted" style="margin:8px 0 14px;">${esc(err?.message || "Please check your connection and try again.")}</p>
+        <button type="button" class="btn btn-primary" onclick="renderView('${esc(state.view)}', false)">Retry</button>
+      </section>`;
+      return;
+    }
+  }
+
+  const sq = dash.squad || {};
+  const capId = sq.captain?.id;
+  const vcId = sq.vice_captain?.id;
+  const bannerHtml = renderProBanner();
+
+  if (state.view === "hub") {
+    main.innerHTML = `
+      <section class="stage-head">
+        <div>
+          <h1>Gameweek ${esc(dash.gw ?? "--")} Optimal XI &amp; Projections</h1>
+          <p class="body-muted">Live expected points, captaincy rankings, and squad audit built from official FPL data.</p>
+        </div>
+        <div class="stage-meta">
+          <span class="deadline-readout num">Deadline: <strong id="gwCountdown">Loading...</strong></span>
+          <button type="button" class="btn btn-primary" onclick="renderView('my-team')">Rate my team</button>
+        </div>
+      </section>
+
+      ${bannerHtml}
+
+      <div class="metrics-strip">
+        <div class="metric-cell">
+          <span class="metric-label">Optimal XI projection</span>
+          <strong class="metric-value accent num">${esc(dash.optimal_xi_xpts ?? 0)} xPts</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">Top projected player</span>
+          <strong class="metric-value num">${esc(dash.top_pick?.name || "-")} (${esc(dash.top_pick?.xpts ?? 0)})</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">Recommended captain</span>
+          <strong class="metric-value">${esc(sq.captain?.name || "-")}</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">Gameweek Pro pass</span>
+          <strong class="metric-value num">KES ${esc(state.priceKes)}</strong>
+        </div>
+      </div>
+
+      <section class="section-block">
+        ${renderPitchBlock(sq.starters || [], sq.bench || [], capId, vcId)}
+        ${renderProFeatureLock("Optimal Best XI and bench")}
+      </section>
+
+      <div class="two-col">
+        <section class="section-block">
+          <div class="section-header">
+            <h2>Low-ownership differentials</h2>
+            <span class="meta-inline">Under 8% owned</span>
+          </div>
+          ${renderPlayerTable(dash.differentials || [])}
+          ${renderProFeatureLock("differentials")}
+        </section>
+        <section class="section-block">
+          <div class="section-header">
+            <h2>Best value per million</h2>
+            <span class="meta-inline">xPts / £m</span>
+          </div>
+          ${renderPlayerTable(dash.value_picks || [])}
+        </section>
+      </div>
+
+      <div class="two-col">
+        <section class="section-block">
+          <div class="section-header">
+            <h2>Most transferred in</h2>
+            <span class="meta-inline">GW ${esc(dash.gw ?? "--")}</span>
+          </div>
+          ${renderPlayerTable(dash.trending_in || [])}
+        </section>
+        <section class="section-block">
+          <div class="section-header">
+            <h2>Gameweek price movers</h2>
+            <span class="meta-inline">Net change</span>
+          </div>
+          ${renderPlayerTable(dash.price_movers || [])}
+        </section>
+      </div>
+    `;
+    startCountdown(dash.deadline);
+  } else if (state.view === "squad") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">${renderPitchBlock(sq.starters || [], sq.bench || [], capId, vcId)}${renderProFeatureLock("Optimal Best XI")}</section>`;
+  } else if (state.view === "captains") {
+    main.innerHTML = `${bannerHtml}<section class="section-block"><div class="section-header"><h2>Top Gameweek captain picks</h2><span class="meta-inline">2x expected points</span></div>${renderPlayerTable(dash.captain_picks || [])}${renderProFeatureLock("captain rankings")}</section>`;
+  } else if (state.view === "prices") {
+    main.innerHTML = `${bannerHtml}<section class="section-block"><div class="section-header"><h2>Gameweek price risers and fallers</h2></div>${renderPlayerTable(dash.price_movers || [])}</section>`;
+  } else if (state.view === "players") {
+    const pool = await loadPlayersPool();
+    const list = pool.length ? pool : (Array.isArray(dash.public_top) ? dash.public_top : []);
+    main.innerHTML = `${bannerHtml}<section class="section-block"><div class="section-header"><h2>Projected xPts player rankings</h2><span class="meta-inline num">${esc(list.length)} shown</span></div>${renderPlayerTable(list)}${renderProFeatureLock("full 80-player rankings")}</section>`;
+  } else if (state.view === "scout") {
+    main.innerHTML = `${bannerHtml}<div class="two-col">
+      <section class="section-block"><div class="section-header"><h2>Low-ownership differentials</h2><span class="meta-inline">&lt;8% owned</span></div>${renderPlayerTable(dash.differentials || [])}${renderProFeatureLock("differentials")}</section>
+      <section class="section-block"><div class="section-header"><h2>Best budget value picks</h2><span class="meta-inline">xPts / £m</span></div>${renderPlayerTable(dash.value_picks || [])}</section>
+    </div>`;
+  } else if (state.view === "fixtures") {
+    const fxList = Array.isArray(dash.fixtures) ? dash.fixtures : [];
+    const teamsMap = dash.teams || {};
+    const fxRows = fxList.map((f) => {
+      const homeLabel = f.home_name || f.home || teamsMap[f.team_h]?.name || teamsMap[f.team_h]?.short_name || f.team_h;
+      const awayLabel = f.away_name || f.away || teamsMap[f.team_a]?.name || teamsMap[f.team_a]?.short_name || f.team_a;
+      return `<tr>
+        <td class="num">GW ${esc(f.event ?? dash.gw ?? "")}</td>
+        <td><strong>${esc(homeLabel)}</strong></td>
+        <td><strong>${esc(awayLabel)}</strong></td>
+        <td class="num">${esc(f.home_fdr ?? f.team_h_difficulty ?? 3)} / ${esc(f.away_fdr ?? f.team_a_difficulty ?? 3)}</td>
+      </tr>`;
+    }).join("");
+    main.innerHTML = `${bannerHtml}<section class="section-block"><div class="section-header"><h2>Upcoming Premier League fixtures</h2></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>Gameweek</th><th>Home</th><th>Away</th><th>FDR (H / A)</th></tr></thead><tbody>${fxRows || `<tr><td colspan="4">No fixtures available right now.</td></tr>`}</tbody></table></div>
+    </section>`;
+  } else if (state.view === "my-team") {
+    const savedTid = readStore("chipped_team_id", state.teamId || "");
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header">
+        <h2>Rate my team and transfer planner</h2>
+      </div>
+      <p class="body-muted">Enter your numeric FPL Team ID to grade your squad, compare positional strength, plan transfers, check chip timing, and inspect mini-leagues.</p>
+      <div class="inline-form">
+        <label for="teamIdInput" class="sr-only">FPL Team ID</label>
+        <input id="teamIdInput" class="input" type="number" inputmode="numeric" placeholder="e.g. 123456" value="${esc(savedTid)}" />
+        <button type="button" class="btn btn-primary" onclick="analyzeMyTeam()">Analyse squad</button>
+      </div>
+    </section>
+    <div id="myTeamResult"></div>`;
+    if (savedTid) {
+      await analyzeMyTeam(savedTid);
+    }
+  } else if (state.view === "accuracy") {
+    const acc = await loadAccuracy();
+    const hist = Array.isArray(acc?.history) ? acc.history : [];
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header">
+        <h2>Captain pick track record</h2>
+      </div>
+      <p class="body-muted" style="margin-bottom:16px;">Pre-deadline captain projections tracked transparently against settled FPL Gameweek points.</p>
+      <div class="metrics-strip">
+        <div class="metric-cell"><span class="metric-label">Avg actual points</span><strong class="metric-value accent num">${esc(acc?.actual_pts ?? acc?.avg_actual_pts ?? 0)}</strong></div>
+        <div class="metric-cell"><span class="metric-label">Avg predicted xPts</span><strong class="metric-value num">${esc(acc?.predicted_xpts ?? acc?.avg_predicted_xpts ?? 0)}</strong></div>
+        <div class="metric-cell"><span class="metric-label">6+ point returns</span><strong class="metric-value num">${esc(acc?.hits_6plus ?? acc?.hits ?? 0)}</strong></div>
+        <div class="metric-cell"><span class="metric-label">Settled Gameweeks</span><strong class="metric-value num">${esc(acc?.settled_count ?? 0)}</strong></div>
+      </div>
+      <div class="table-wrap" style="margin-top:18px"><table class="data-table">
+        <thead><tr><th>Gameweek</th><th>Captain</th><th>Predicted xPts</th><th>Actual pts</th><th>Status</th></tr></thead>
+        <tbody>${hist.map((h) => `<tr>
+          <td class="num">GW ${esc(h.gw)}</td>
+          <td><strong>${esc(h.player_name)}</strong></td>
+          <td class="num">${esc(h.predicted_xpts)}</td>
+          <td class="num">${h.actual_pts ?? "-"}</td>
+          <td>${h.settled ? `<strong style="color:var(--accent);">Settled</strong>` : "Pending"}</td>
+        </tr>`).join("") || `<tr><td colspan="5">No captain picks logged yet.</td></tr>`}</tbody>
+      </table></div>
+    </section>`;
+  } else if (state.view === "cup") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>Chipped Pro Cup and mini-leagues</h2></div>
+      <p class="body-muted" style="margin-bottom:14px;">Inspect live classic mini-league standings and weekly Gameweek scores for your squad.</p>
+      <button type="button" class="btn btn-primary" onclick="renderView('my-team')">Check my mini-leagues</button>
+    </section>`;
+  } else if (state.view === "how-it-works") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>How Chipped works</h2></div>
+      <ol class="body-list">
+        <li><strong>Live FPL sync and xPts projections:</strong> Pulls player form, fixture difficulty ratings (FDR), and injury availability to rank expected points.</li>
+        <li><strong>Unlock Gameweek Pro (KES ${esc(state.priceKes)}):</strong> Send an M-Pesa prompt for the active Gameweek with zero passwords or account signups.</li>
+        <li><strong>Restore anytime:</strong> Paid on another device or cleared your browser? Select Paid number in the header to restore access for the active Gameweek.</li>
+      </ol>
+      <p class="attribution-note">${esc(dash.attribution || "Data sourced from the official Fantasy Premier League API. Independent tool, not affiliated with the Premier League.")}</p>
+    </section>`;
+  } else if (state.view === "privacy") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>Privacy policy</h2></div>
+      <p class="body-muted">Chipped requires no accounts and no passwords. Your M-Pesa number is used solely to initiate your Gameweek payment prompt and restore active Pro access, and public FPL Team IDs are queried only to display public squad and league data.</p>
+    </section>`;
+  } else if (state.view === "terms") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>Terms of use</h2></div>
+      <p class="body-muted">Expected points, squad ratings, and transfer suggestions are statistical estimates built from official FPL data, not guaranteed match outcomes.</p>
+    </section>`;
+  } else if (state.view === "data-and-methodology") {
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>Data and methodology</h2></div>
+      <p class="body-muted">Projections combine official FPL expected points, recent form, fixture difficulty multipliers, double-Gameweek adjustments, and fitness availability within a £100.0m 15-player squad budget.</p>
+    </section>`;
+  } else if (state.view === "changelog") {
+    const entries = await loadChangelog();
+    main.innerHTML = `${bannerHtml}<section class="section-block">
+      <div class="section-header"><h2>Product changelog</h2></div>
+      ${entries.map((e) => `<div class="changelog-entry">
+        <div class="section-header" style="margin-bottom:8px;">
+          <h3>${esc(e.version)} · ${esc(e.title)}</h3>
+          <span class="meta-inline num">${esc(e.date)}</span>
+        </div>
+        <ul class="body-list">${(Array.isArray(e.items) ? e.items : []).map((it) => `<li>${esc(it)}</li>`).join("")}</ul>
+      </div>`).join("")}
+    </section>`;
+  }
+}
+
+function openPayModal() {
+  const m = document.getElementById("payModal");
+  if (m) m.classList.add("open");
+  const inp = document.getElementById("payPhone");
+  if (inp) {
+    if (state.phone) inp.value = state.phone;
+    inp.focus();
+  }
+  const statusEl = document.getElementById("payStatus");
+  if (statusEl) {
+    statusEl.style.color = "";
+    statusEl.textContent = `Enter your Safaricom M-Pesa number to receive a KES ${state.priceKes} prompt for GW ${state.gw ?? ""}.`;
+  }
+}
+
+function openRestoreModal() {
+  const m = document.getElementById("restoreModal");
+  if (m) m.classList.add("open");
+  const inp = document.getElementById("restorePhone");
+  if (inp) {
+    if (state.phone) inp.value = state.phone;
+    inp.focus();
+  }
+  const statusEl = document.getElementById("restoreStatus");
+  if (statusEl) {
+    statusEl.style.color = "";
+    statusEl.textContent = "";
+  }
+}
+
+function closeModals() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.remove("open"));
+}
+
+async function submitStkPush(ev) {
+  if (ev) ev.preventDefault();
+  const phoneEl = document.getElementById("payPhone");
+  const statusEl = document.getElementById("payStatus");
+  const phone = (phoneEl?.value || "").trim();
+  if (statusEl) {
+    statusEl.style.color = "#00ff87";
+    statusEl.textContent = "Sending M-Pesa prompt to your phone...";
+  }
+
+  try {
+    const res = await fetch("/api/pay/stk-push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, gw: state.gw }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      if (statusEl) {
+        statusEl.style.color = "#ff85a8";
+        statusEl.textContent = data.detail || data.error || "Could not send M-Pesa prompt.";
+      }
+      return;
+    }
+
+    state.refId = data.ref_id || "";
+    state.phone = data.phone || phone;
+    writeStore("chipped_ref_id", state.refId);
+    writeStore("chipped_phone", state.phone);
+
+    if (data.status === "paid" || data.paid) {
+      state.isPro = true;
+      state.confirmNotice = data.message || `GW ${state.gw} Pro unlocked for +${state.phone}.`;
+      if (statusEl) {
+        statusEl.style.color = "#00ff87";
+        statusEl.textContent = `Confirmed! ${state.confirmNotice}`;
+      }
+      syncChrome();
+      setTimeout(async () => {
+        closeModals();
+        await loadDashboard();
+        await renderView(state.view, false);
+      }, 1100);
+      return;
+    }
+
+    if (statusEl) {
+      statusEl.style.color = "#00ff87";
+      statusEl.textContent = data.message || `M-Pesa prompt sent to +${state.phone}. Enter your PIN on your phone.`;
+    }
+
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    let tries = 0;
+    state.pollTimer = setInterval(async () => {
+      tries += 1;
+      if (statusEl) {
+        statusEl.textContent = `M-Pesa prompt sent to +${state.phone}. Checking payment confirmation (${tries}/24)...`;
+      }
+      try {
+        const sRes = await fetch(`/api/pay/status/${encodeURIComponent(state.refId)}?phone=${encodeURIComponent(state.phone)}`, { cache: "no-store" });
+        const sData = await sRes.json();
+        if (sData.unlocked || sData.paid) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          state.isPro = true;
+          state.confirmNotice = `Payment confirmed for +${state.phone}. GW ${state.gw} Pro is now active.`;
+          if (statusEl) {
+            statusEl.style.color = "#00ff87";
+            statusEl.textContent = `Payment confirmed! Unlocking GW ${state.gw} Pro...`;
+          }
+          syncChrome();
+          setTimeout(async () => {
+            closeModals();
+            await loadDashboard();
+            await renderView(state.view, false);
+          }, 1000);
+        } else if (tries >= 24) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          if (statusEl) {
+            statusEl.style.color = "#ff85a8";
+            statusEl.textContent = "Confirmation timed out. If you entered your M-Pesa PIN, select Paid number to verify and unlock.";
+          }
+        }
+      } catch (_) {}
+    }, 3000);
+  } catch (_) {
+    if (statusEl) {
+      statusEl.style.color = "#ff85a8";
+      statusEl.textContent = "Network error while sending M-Pesa prompt.";
+    }
+  }
+}
+
+async function submitRestorePhone(ev) {
+  if (ev) ev.preventDefault();
+  const phoneEl = document.getElementById("restorePhone");
+  const statusEl = document.getElementById("restoreStatus");
+  const phone = (phoneEl?.value || "").trim();
+  if (statusEl) {
+    statusEl.style.color = "#00ff87";
+    statusEl.textContent = "Checking M-Pesa payment for active Gameweek...";
+  }
+
+  try {
+    const res = await fetch("/api/pay/restore-phone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, gw: state.gw }),
+    });
+    const data = await res.json();
+    if (!res.ok || (!data.unlocked && !data.paid)) {
+      if (statusEl) {
+        statusEl.style.color = "#ff85a8";
+        statusEl.textContent = data.message || data.detail || data.error || "No active unlock found for this number.";
+      }
+      return;
+    }
+
+    state.phone = data.phone || phone;
+    state.refId = data.ref_id || state.refId;
+    state.isPro = true;
+    state.confirmNotice = data.message || `Pro access restored for +${state.phone} (GW ${state.gw}).`;
+    writeStore("chipped_phone", state.phone);
+    if (state.refId) writeStore("chipped_ref_id", state.refId);
+    if (statusEl) {
+      statusEl.style.color = "#00ff87";
+      statusEl.textContent = `Confirmed! ${state.confirmNotice}`;
+    }
+    syncChrome();
+    setTimeout(async () => {
+      closeModals();
+      await loadDashboard();
+      await renderView(state.view, false);
+    }, 900);
+  } catch (_) {
+    if (statusEl) {
+      statusEl.style.color = "#ff85a8";
+      statusEl.textContent = "Network error while checking unlock.";
+    }
+  }
+}
+
+window.addEventListener("scroll", () => {
+  const topbar = document.getElementById("topbar");
+  if (topbar) topbar.classList.toggle("scrolled", window.scrollY > 8);
+}, { passive: true });
+
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") closeModals();
 });
 
-document.addEventListener("DOMContentLoaded", () => {
-  applyView(PATH_TO_VIEW[window.location.pathname] || "hub");
-  loadDashboard();
+window.addEventListener("popstate", (ev) => {
+  const v = ev.state?.view || "hub";
+  renderView(v, false);
+});
+
+window.addEventListener("DOMContentLoaded", async () => {
+  const p = window.location.pathname;
+  const reverseMap = {
+    "/": "hub",
+    "/squad": "squad",
+    "/captains": "captains",
+    "/prices": "prices",
+    "/players": "players",
+    "/scout": "scout",
+    "/fixtures": "fixtures",
+    "/my-team": "my-team",
+    "/accuracy": "accuracy",
+    "/cup": "cup",
+    "/how-it-works": "how-it-works",
+    "/privacy": "privacy",
+    "/terms": "terms",
+    "/data-and-methodology": "data-and-methodology",
+    "/changelog": "changelog",
+  };
+  const initialView = reverseMap[p] || "hub";
+  try {
+    await loadDashboard();
+  } catch (_) {}
+  await renderView(initialView, false);
 });
